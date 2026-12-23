@@ -1,0 +1,325 @@
+import io
+import os
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+from depkiller.cli import main
+from depkiller.project import declarations, find_sources
+from depkiller.scan import Inventory, scan
+
+
+class ProjectTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name).resolve()
+
+    def write(self, name, text):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(text).lstrip(), encoding="utf-8")
+
+    def run_cli(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(main([str(self.root), *args]), 0)
+        return out.getvalue(), err.getvalue()
+
+    def analyze(self):
+        files, local = find_sources(self.root, [])
+        inventory = Inventory(declarations(self.root), local, {}, set())
+        self.assertEqual(scan(self.root, files, inventory), 0)
+        return inventory.usage
+
+    def test_module_entry_point_and_no_execution(self):
+        self.write("requirements.txt", "unused\n")
+        self.write("app.py", "raise RuntimeError('must never run')\n")
+        run = subprocess.run(
+            [sys.executable, "-m", "depkiller", str(self.root)],
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+            check=True,
+        )
+        self.assertEqual(run.stderr, "")
+        self.assertIn("|1|unused|100|low|0|0|0|", run.stdout)
+        self.assertIn("check CLI/plugins", run.stdout)
+
+    def test_manifests_normalization_and_local_includes(self):
+        self.write(
+            "pyproject.toml",
+            """
+            [project]
+            dependencies = ["Some_Name[socks]>=2", "main @ https://example.invalid/x"]
+            [project.optional-dependencies]
+            web = ["Flask"]
+            [dependency-groups]
+            test = ["pytest", {include-group = "lint"}]
+            lint = ["ruff"]
+            [tool.poetry.dependencies]
+            python = ">=3.14"
+            Pillow = "*"
+            [tool.poetry.group.docs.dependencies]
+            mkdocs = "*"
+            [tool.uv]
+            dev-dependencies = ["ipdb"]
+        """,
+        )
+        self.write(
+            "requirements.txt",
+            """
+            --index-url https://example.invalid
+            -r pins/base.in
+            -r https://example.invalid/requirements.txt
+            Some.Name==3
+            ./tools
+            git+https://example.invalid
+        """,
+        )
+        self.write(
+            "pins/base.in",
+            """
+            --requirement=base.in
+            platform-only; sys_platform == 'win32' # comment
+        """,
+        )
+        self.write("requirements/dev.txt", "Mypy\n")
+        deps = declarations(self.root)
+        self.assertEqual(
+            set(deps),
+            {
+                "some-name",
+                "main",
+                "flask",
+                "pytest",
+                "ruff",
+                "pillow",
+                "mkdocs",
+                "ipdb",
+                "platform-only",
+                "mypy",
+            },
+        )
+        self.assertEqual(deps["some-name"].origins, ["pyproject.toml", "requirements.txt:4"])
+        self.assertEqual(deps["flask"].origins, ["extra:web"])
+        self.assertEqual(deps["pytest"].origins, ["group:test"])
+
+    def test_configured_tools_and_multiple_manifests(self):
+        self.write(
+            "pyproject.toml",
+            """
+            [project]
+            name = "self"
+            dependencies = ["ruff", "self[web]"]
+            [tool.ruff]
+            line-length = 99
+        """,
+        )
+        self.write(
+            "setup.cfg",
+            """
+            [options]
+            install_requires =
+                config-only>=1
+            [options.extras_require]
+            db =
+                driver
+        """,
+        )
+        self.write(
+            "Pipfile",
+            """
+            [packages]
+            web = "*"
+            [dev-packages]
+            coverage = "*"
+        """,
+        )
+        self.write("app.py", "print('x')")
+        out, _ = self.run_cli()
+        self.assertIn("5 declared", out)
+        self.assertIn("|ruff|75|high|", out)
+        self.assertIn("tool.ruff", out)
+        self.assertIn("|driver|", out)
+        self.assertIn("Pipfile:dev-packages", out)
+        self.assertNotIn("|self|", out)
+
+    @patch("depkiller.popularity.enrich")
+    def test_allow_list_before_enrichment(self, enrich):
+        self.write("requirements.txt", "a\nb\nc\n")
+        self.write("run.py", "import a")
+        out, _ = self.run_cli("--only", "A", "--only", "c", "--popularity")
+        self.assertEqual([c.usage.name for c in enrich.call_args.args[0]], ["a", "c"])
+        self.assertNotIn("|b|", out)
+
+    @patch("depkiller.popularity.enrich")
+    @patch("socket.socket.connect", side_effect=AssertionError("network access"))
+    @patch("socket.getaddrinfo", side_effect=AssertionError("DNS access"))
+    def test_offline_is_default_and_flag_must_be_explicit(self, dns, connect, enrich):
+        self.write("requirements.txt", "rare\n")
+        self.write("app.py", "import rare\nrare.run()\n")
+        out, _ = self.run_cli()
+        self.assertIn("offline", out)
+        self.assertNotIn("PyPI", out)
+        with self.assertRaises(SystemExit):
+            self.run_cli("--pop")
+        dns.assert_not_called()
+        connect.assert_not_called()
+        enrich.assert_not_called()
+
+    def test_aliases_chains_and_scopes(self):
+        self.write(
+            "app.py",
+            """
+            import requests as r, yaml
+            from PIL import Image as I
+            from sklearn.metrics import accuracy_score as accuracy
+            from .local import something
+            def shadow(r):
+                return r.fake()
+            def inner():
+                import tomli as r
+                return r.loads("")
+            I.open("demo.jpg").save("new.jpg")
+            r.get("url").json()
+            r.get("url")
+            r.utils.quote("text")
+            accuracy([], [])
+            __all__ = ["yaml"]
+            r = object()
+            r.not_requests()
+        """,
+        )
+        deps = self.analyze()
+        self.assertEqual(set(deps), {"requests", "tomli", "pillow", "scikit-learn", "pyyaml"})
+        self.assertEqual(deps["requests"].symbols, {"requests.get": 2, "requests.utils.quote": 1})
+        self.assertEqual(deps["requests"].sites["requests.get"], "app.py:11")
+        self.assertEqual(deps["tomli"].symbols, {"tomli.loads": 1})
+        self.assertEqual(deps["pillow"].symbols, {"PIL.Image.open": 1})
+        self.assertEqual(deps["scikit-learn"].symbols, {"sklearn.metrics.accuracy_score": 1})
+        self.assertEqual(deps["pyyaml"].symbols, {"yaml": 1})
+
+    def test_import_only_dynamic_and_wildcard(self):
+        self.write(
+            "tests/test_demo.py",
+            """
+            import importlib as lib
+            from importlib import import_module as load
+            from plug import *
+            import side_effect
+            lib.import_module("first.lib")
+            load("second")
+            __import__("third")
+            load(".relative", package="p")
+        """,
+        )
+        out, _ = self.run_cli()
+        self.assertIn("tests only wildcard", out)
+        self.assertIn("check side effects/exports", out)
+        self.assertIn("|side-effect|80|low|1|0|0|", out)
+        self.assertIn("|plug|80|high|", out)
+        for name in ("first", "second", "third"):
+            self.assertIn(f"|{name}|63|high|", out)
+        self.assertNotIn("relative", out)
+        self.assertEqual(out.count("tests only dynamic"), 3)
+
+    def test_inference_filters_stdlib_local_modules_and_environments(self):
+        self.write("src/demo/__init__.py", "")
+        self.write("src/utils.py", "import sys")
+        self.write(
+            "app.py",
+            """
+            import math, os, tomllib, demo, utils, other
+            from .foo import bar
+        """,
+        )
+        for folder in (".venv", "build", "dist", "vendor", ".hidden", "env2", "generated"):
+            self.write(f"{folder}/bad.py", "import unwanted")
+        self.write("env2/pyvenv.cfg", "")
+        out, _ = self.run_cli("--exclude", "generated")
+        self.assertIn("1 inferred", out)
+        self.assertIn("|other|", out)
+
+    def test_threshold_limit_mapping_and_ignoring(self):
+        self.write("requirements.txt", "internal\nmy-pkg\nheavy\ntomli\n")
+        self.write(
+            "app.py",
+            """
+            import custom
+            from tomli import loads
+            import heavy
+            heavy.one(heavy.two(), heavy.three(), heavy.four())
+            loads("")
+        """,
+        )
+        args = ["--map", "My_Pkg=custom", "--ignore", "INTERNAL"]
+        out, err = self.run_cli(*args)
+        self.assertEqual(err, "")
+        self.assertIn("2/2 candidates", out)
+        self.assertNotIn("|heavy|", out)
+        self.assertNotIn("internal", out)
+        self.assertIn("|my-pkg|80|", out)
+        self.assertIn("tomllib", out)
+        out, _ = self.run_cli(*args, "--top", "1", "--threshold", "0")
+        self.assertIn("1/3 candidates", out)
+        self.assertNotIn("tomli", out)
+
+    def test_encoding_cookie_and_partial_results(self):
+        self.write("requirements.txt", "rare\n")
+        self.write("broken.py", "if True")
+        (self.root / "ok.py").write_bytes(b"# coding: latin-1\nimport rare\nrare.run('\xe9')\n")
+        out, err = self.run_cli()
+        self.assertIn("broken.py", err)
+        self.assertNotIn("broken.py", out)
+        self.assertIn("Incomplete scan", out)
+        self.assertIn("|rare|63|unknown|", out)
+
+    def test_empty_and_invalid_input(self):
+        out, _ = self.run_cli()
+        self.assertIn("No third-party dependencies found", out)
+        for args in (["--top", "0"], ["--threshold", "101"], ["--map", "bad"]):
+            with self.assertRaises(SystemExit) as exc:
+                self.run_cli(*args)
+            self.assertEqual(exc.exception.code, 2)
+        self.write("pyproject.toml", "[invalid")
+        with self.assertRaises(SystemExit) as exc:
+            self.run_cli()
+        self.assertEqual(exc.exception.code, 2)
+
+    def test_online_only_candidates_then_limit(self):
+        self.write("requirements.txt", "private\ncommon\nrare\nheavy")
+        self.write("app.py", "import heavy\nheavy.do(heavy.a, heavy.b, heavy.c)\n")
+        calls = []
+
+        def fake_request(host, name):
+            calls.append((host, name))
+            if host == "pypistats.org":
+                return {"data": {"last_month": 0 if name == "rare" else 900_000}}
+            return {
+                "info": {"summary": f"{name} text\n| # header \x60 <img>"},
+                "urls": [{"upload_time": "2015-03-04"}],
+            }
+
+        with (
+            patch.dict(os.environ, XDG_CACHE_HOME=str(self.root)),
+            patch("depkiller.popularity.request", side_effect=fake_request),
+        ):
+            out, err = self.run_cli("--popularity", "--top", "1", "--ignore", "private")
+            self.assertEqual(err, "")
+            self.assertEqual(
+                self.run_cli("--popularity", "--top", "1", "--ignore", "private")[0], out
+            )
+        self.assertCountEqual(
+            calls,
+            [(host, name) for host in ("pypi.org", "pypistats.org") for name in ("rare", "common")],
+        )
+        self.assertIn("rare text / # header ' <img>", out)
+        self.assertNotIn("common", out)
+        self.assertLess(out.index("rare text"), out.index("## Removal ranking"))
+        self.assertIn("|1|rare|115|low|", out.splitlines()[-1])

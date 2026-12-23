@@ -1,0 +1,123 @@
+"""Command-line entry point for python -m depkiller."""
+
+import argparse
+from pathlib import Path
+
+from .project import NAME, declarations, find_sources, normalize
+from .ranking import Candidate, rank, underuse
+from .report import markdown
+from .scan import Inventory, scan
+
+
+def mapping(value: str) -> tuple[str, str]:
+    dist, _, module = value.partition("=")
+    if not NAME.fullmatch(dist) or not all(p.isidentifier() for p in module.split(".")):
+        raise argparse.ArgumentTypeError("expected DIST=IMPORT, e.g. Pillow=PIL")
+    return module, normalize(dist)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m depkiller",
+        allow_abbrev=False,
+        description="Rank underused Python dependencies for review. Offline by default. "
+        "Writes Markdown and never runs or edits the scanned project.",
+    )
+    parser.add_argument(
+        "path",
+        nargs="?",
+        type=Path,
+        default=Path.cwd(),
+        help="project directory (default: current directory)",
+    )
+    parser.add_argument(
+        "--popularity",
+        action="store_true",
+        help="send candidate names to PyPI and PyPI Stats for summaries, "
+        "release age and monthly downloads (24h cache)",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=int,
+        default=50,
+        metavar="N",
+        help="minimum local underuse, 0 to 100 (default: 50)",
+    )
+    parser.add_argument(
+        "--top", type=int, metavar="N", help="show only the first N results after ranking"
+    )
+    parser.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="DIST",
+        help="restrict ranking and lookups to these distributions (repeatable)",
+    )
+    parser.add_argument(
+        "--ignore",
+        action="append",
+        default=[],
+        metavar="DIST",
+        help="skip a distribution, including lookups (repeatable)",
+    )
+    parser.add_argument(
+        "--map",
+        type=mapping,
+        action="append",
+        default=[],
+        metavar="DIST=IMPORT",
+        help="map an import to its distribution (repeatable)",
+    )
+    parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        metavar="GLOB",
+        help="skip matching relative source paths or directories (repeatable)",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not 0 <= args.threshold <= 100:
+        parser.error("--threshold must be between 0 and 100")
+    if args.top is not None and args.top < 1:
+        parser.error("--top must be positive")
+    try:
+        root = args.path.resolve()
+        if not root.is_dir():
+            parser.error(f"not a directory: {root}")
+        declared = declarations(root)
+        paths, local = find_sources(root, args.exclude)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    inventory = Inventory(declared, local, dict(args.map), {normalize(n) for n in args.ignore})
+    skipped = scan(root, paths, inventory)
+    files = len(paths) - skipped
+    candidates = []
+    only = {normalize(n) for n in args.only}
+    for usage in inventory.usage.values():
+        if only and usage.name not in only:
+            continue
+        score = underuse(usage, files)
+        if score >= args.threshold:
+            candidates.append(Candidate(usage, score))
+    if args.popularity:
+        from .popularity import enrich
+
+        enrich(candidates)
+    print(
+        markdown(
+            rank(candidates),
+            files=files,
+            skipped=skipped,
+            dependencies=len(inventory.usage),
+            inferred=inventory.infer,
+            threshold=args.threshold,
+            popularity=args.popularity,
+            top=args.top,
+        )
+    )
+    return 0
