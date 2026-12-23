@@ -48,7 +48,7 @@ class ProjectTests(unittest.TestCase):
             check=True,
         )
         self.assertEqual(run.stderr, "")
-        self.assertIn("|1|unused|100|low|0|0|0|", run.stdout)
+        self.assertIn("|1|unused|100|0|0|0|", run.stdout)
         self.assertIn("check CLI/plugins", run.stdout)
 
     def test_manifests_normalization_and_local_includes(self):
@@ -144,7 +144,7 @@ class ProjectTests(unittest.TestCase):
         self.write("app.py", "print('x')")
         out, _ = self.run_cli()
         self.assertIn("5 declared", out)
-        self.assertIn("|ruff|75|high|", out)
+        self.assertIn("|ruff|75|", out)
         self.assertIn("tool.ruff", out)
         self.assertIn("|driver|", out)
         self.assertIn("Pipfile:dev-packages", out)
@@ -155,7 +155,7 @@ class ProjectTests(unittest.TestCase):
         self.write("requirements.txt", "a\nb\nc\n")
         self.write("run.py", "import a")
         out, _ = self.run_cli("--only", "A", "--only", "c", "--popularity")
-        self.assertEqual([c.usage.name for c in enrich.call_args.args[0]], ["a", "c"])
+        self.assertEqual([c.usage.name for c in enrich.call_args.args[0]], ["c", "a"])
         self.assertNotIn("|b|", out)
 
     @patch("depkiller.popularity.enrich")
@@ -263,10 +263,10 @@ class ProjectTests(unittest.TestCase):
         out, _ = self.run_cli()
         self.assertIn("tests only wildcard", out)
         self.assertIn("check side effects/exports", out)
-        self.assertIn("|side-effect|80|low|1|0|0|", out)
-        self.assertIn("|plug|80|high|", out)
+        self.assertIn("|side-effect|80|1|0|0|", out)
+        self.assertIn("|plug|80|", out)
         for name in ("first", "second", "third"):
-            self.assertIn(f"|{name}|63|high|", out)
+            self.assertIn(f"|{name}|63|", out)
         self.assertNotIn("relative", out)
         self.assertEqual(out.count("tests only dynamic"), 3)
 
@@ -324,13 +324,42 @@ class ProjectTests(unittest.TestCase):
         self.assertIn("Python 3.11+", out)
         self.assertIn("cost more to maintain", out)
         self.assertEqual(
-            default.partition("## Removal ranking")[2], out.partition("## Removal ranking")[2]
+            default.partition("## Usage footprint")[2], out.partition("## Usage footprint")[2]
         )
         limited, _ = self.run_cli("--plan", "--top", "1")
         self.assertIn("**other**", limited)
         self.assertNotIn("**unused**", limited)
         self.assertNotIn("timeouts", limited)
         self.assertEqual(before, {p: p.read_bytes() for p in self.root.iterdir()})
+
+    def test_usage_footprint_is_not_a_removal_risk_estimate(self):
+        self.write("requirements.txt", "unused\nside-effect\nrequests\nmore-itertools")
+        self.write(
+            "app.py",
+            "import side_effect, requests, more_itertools\nrequests.get(url)\n"
+            + "more_itertools.first(items, default=None)\n" * 20,
+        )
+        out, _ = self.run_cli("--threshold", "0")
+        self.assertIn("## Usage footprint", out)
+        self.assertIn("Removal risk is **unknown**", out)
+        self.assertNotIn("|Risk|", out)
+        self.assertIn("|1|unused|100|0|0|0|", out)
+        self.assertIn("|2|side-effect|80|1|0|0|", out)
+        self.assertIn("|3|requests|63|1|1|1|repo|", out)
+        self.assertIn("|4|more-itertools|37|1|20|1|", out)
+
+    def test_shared_import_requires_a_provider_choice(self):
+        self.write("requirements.txt", "pydispatcher\npypydispatcher")
+        self.write("app.py", "from pydispatch import dispatcher\ndispatcher.send(signal)")
+        out, _ = self.run_cli("--plan")
+        self.assertEqual(out.count("shared import `pydispatch`"), 2)
+        self.assertNotIn("no import match", out)
+        self.assertIn("Check platform markers", out)
+        out, _ = self.run_cli("--ignore", "pypydispatcher")
+        self.assertIn("shared import `pydispatch`", out)
+        out, _ = self.run_cli("--map", "pydispatcher=pydispatch", "--ignore", "pypydispatcher")
+        self.assertIn("|pydispatcher|63|1|1|1|", out)
+        self.assertNotIn("shared import", out)
 
     def test_plan_handles_inference_guards_and_incomplete_scans(self):
         self.write("app.py", "try:\n import tomli\nexcept ImportError:\n pass\ntomli.loads(data)")
@@ -357,7 +386,8 @@ class ProjectTests(unittest.TestCase):
         self.assertIn("broken.py", err)
         self.assertNotIn("broken.py", out)
         self.assertIn("Incomplete scan", out)
-        self.assertIn("|rare|63|unknown|", out)
+        self.assertIn("|rare|63|1|1|1|", out)
+        self.assertIn("Removal risk is **unknown**", out)
 
     def test_incomplete_scan_preserves_positive_evidence_only(self):
         self.write("requirements.txt", "rare\nrequests")
@@ -366,8 +396,8 @@ class ProjectTests(unittest.TestCase):
         self.write("deps/rare-1.0.dist-info/RECORD", "rare.py,,")
         self.write("deps/rare.py", "pass")
         out, _ = self.run_cli("--site-packages", str(self.root / "deps"))
-        self.assertIn("|rare|100|unknown|0|0|0|?|", out)
-        self.assertIn("|requests|68|unknown|1|1|1|repo +5|", out)
+        self.assertIn("|rare|100|0|0|0|?|", out)
+        self.assertIn("|requests|63|1|1|1|repo|", out)
         self.assertNotIn("no import", out)
         self.assertNotIn("no match", out)
 
@@ -396,7 +426,7 @@ class ProjectTests(unittest.TestCase):
             self.run_cli()
         self.assertEqual(exc.exception.code, 2)
 
-    def test_online_only_candidates_then_limit(self):
+    def test_only_displayed_names_reach_online_services(self):
         self.write("requirements.txt", "private\ncommon\nrare\nheavy")
         self.write("app.py", "import heavy\nheavy.do(heavy.a, heavy.b, heavy.c)\n")
         calls = []
@@ -421,14 +451,14 @@ class ProjectTests(unittest.TestCase):
             )
         self.assertCountEqual(
             calls,
-            [(host, name) for host in ("pypi.org", "pypistats.org") for name in ("rare", "common")],
+            [("pypi.org", "common"), ("pypistats.org", "common")],
         )
-        self.assertIn("rare text / # header ' <img>", out)
-        self.assertNotIn("common", out)
-        self.assertLess(out.index("rare text"), out.index("## Removal ranking"))
-        self.assertIn("|1|rare|115|low|", out.splitlines()[-1])
+        self.assertIn("common text / # header ' <img>", out)
+        self.assertNotIn("rare", out)
+        self.assertLess(out.index("common text"), out.index("## Usage footprint"))
+        self.assertIn("|1|common|100|", out.splitlines()[-1])
 
-    def test_maintainer_column_and_aggregate_delta(self):
+    def test_registry_context_preserves_local_order_and_scores(self):
         self.write("requirements.txt", "org\nmissing\nsolo\npair")
         self.write("app.py", "pass")
 
@@ -453,15 +483,15 @@ class ProjectTests(unittest.TestCase):
             out, err = self.run_cli("--popularity")
         self.assertEqual(request.call_count, 8)
         self.assertEqual(err, "")
-        self.assertIn("|Maintainers|Delta|", out)
+        self.assertIn("|Maintainers|", out)
+        self.assertNotIn("Delta", out)
         self.assertNotIn("first-user", out)
         rows = out.splitlines()[-4:]
-        for row, name, score, summary in zip(
+        for row, name, count in zip(
             rows,
-            ["solo", "pair", "missing", "org"],
-            [120, 117, 115, 115],
-            ["1 (+5)|+20", "2 (+2)|+17", "?|+15", "1 (org)|+15"],
+            ["missing", "org", "pair", "solo"],
+            ["?", "1 (org)", "2", "1"],
             strict=True,
         ):
-            self.assertIn(f"|{name}|{score}|", row)
-            self.assertIn(f"|{summary}|", row)
+            self.assertIn(f"|{name}|100|", row)
+            self.assertIn(f"|{count}|`requirements.txt", row)

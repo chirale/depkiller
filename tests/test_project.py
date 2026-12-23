@@ -80,6 +80,19 @@ class ProjectFilesTests(unittest.TestCase):
         self.write("deps/test.in", "test\n")
         self.assertEqual(set(declarations(self.root)), {"web", "test"})
 
+    def test_poetry_extras_preserve_explicit_scope(self):
+        self.write(
+            "pyproject.toml",
+            '[tool.poetry.dependencies]\nbase = "*"\n'
+            'some_lib = { version = "*", optional = true }\n'
+            'other = { version = "*", optional = true }\n'
+            '[tool.poetry.extras]\nnotebook = ["some-lib"]\nui = ["some_lib"]',
+        )
+        deps = declarations(self.root)
+        self.assertEqual(deps["base"].origins, ["pyproject.toml"])
+        self.assertEqual(deps["some-lib"].origins, ["extra:notebook", "extra:ui"])
+        self.assertEqual(deps["other"].origins, ["pyproject.toml (optional)"])
+
     def test_skip_special_files_in_source_tree(self):
         self.write("pipe.py", "")
         self.write("app.py", "")

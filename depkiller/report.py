@@ -41,6 +41,8 @@ def review_check(usage: Usage) -> str:
     """Choose one specific next check per row, prioritizing missing evidence."""
     if usage.tool:
         return "Find which CI or developer commands read this tool configuration."
+    if usage.shared_import:
+        return "Check platform markers and use `--map` for the provider in each environment."
     if not usage.files:
         return "Check entry points, plugins, scripts and CI before assuming it is unused."
     if "guarded" in usage.flags:
@@ -92,8 +94,14 @@ def evidence(usage: Usage, incomplete: bool) -> str:
             parts.append(f"+{len(usage.origins) - 1}")
     if usage.tool:
         parts.append(code(usage.tool))
+    if usage.shared_import:
+        parts.append(f"shared import {code(usage.shared_import)}, check markers")
+        if not usage.files:
+            return " ".join(parts)
     if not usage.files:
-        parts.append("verify source coverage" if incomplete else "no import, check CLI/plugins")
+        parts.append(
+            "verify source coverage" if incomplete else "no import match, check CLI/plugins/aliases"
+        )
         return " ".join(parts)
     if usage.tests_only:
         parts.append("tests only")
@@ -121,7 +129,7 @@ def network_cell(usage: Usage, incomplete: bool) -> str:
     call = usage.network
     if not call.api:
         return "?" if incomplete else call.source
-    label = f"{call.source} +{call.bonus}"
+    label = call.source
     # Avoid repeating the API and location already shown in the evidence column.
     if call.source == "repo" and usage.symbols:
         symbol = usage.symbols.most_common(1)[0][0]
@@ -133,7 +141,7 @@ def network_cell(usage: Usage, incomplete: bool) -> str:
 
 
 def markdown(
-    rows: list[Candidate],
+    shown: list[Candidate],
     *,
     files: int,
     skipped: int,
@@ -141,10 +149,9 @@ def markdown(
     inferred: bool,
     threshold: int,
     popularity: bool,
-    top: int | None,
+    candidate_count: int,
     plan: bool = False,
 ) -> str:
-    shown = rows[:top]
     source = "inferred" if inferred else "declared"
     mode = "PyPI + PyPI Stats" if popularity else "offline"
     incomplete = skipped > 0 or not files
@@ -153,8 +160,8 @@ def markdown(
         "",
         (
             f"{files} {'file' if files == 1 else 'files'} | {dependencies} {source} | "
-            f"{len(shown)}/{len(rows)} {'candidate' if len(rows) == 1 else 'candidates'} "
-            f"(local >= {threshold}) | {mode}"
+            f"{len(shown)}/{candidate_count} {'candidate' if candidate_count == 1 else 'candidates'} "
+            f"(underuse >= {threshold}) | {mode}"
         ),
     ]
     if incomplete:
@@ -168,24 +175,23 @@ def markdown(
             )
     if shown and plan:
         lines.extend(review_plan(shown, incomplete, inferred))
-    lines += ["", "## Removal ranking", ""]
-    if not rows:
+    lines += ["", "## Usage footprint", ""]
+    if not shown:
         lines.append("No candidates." if dependencies else "No third-party dependencies found.")
         return "\n".join(lines)
-    columns = ["#", "Dependency", "Score", "Risk", "Files", "Refs", "APIs", "Network"]
+    lines += ["Higher underuse means less observed use. Removal risk is **unknown**.", ""]
+    columns = ["#", "Dependency", "Underuse", "Files", "Refs", "APIs", "Network"]
     if popularity:
-        columns.extend(["Local", "DL/mo", "Age (d)", "Maintainers", "Delta"])
+        columns.extend(["DL/mo", "Age (d)", "Maintainers"])
     columns.append("Evidence / next check")
     lines.append("|" + "|".join(columns) + "|")
     lines.append("|" + "---|" * len(columns))
     for index, row in enumerate(shown, 1):
         usage = row.usage
-        risk = "unknown" if incomplete else row.risk
         cells = [
             index,
             usage.name,
             row.score,
-            risk,
             len(usage.files),
             usage.symbols.total(),
             len(usage.symbols),
@@ -196,11 +202,7 @@ def markdown(
             maintainers = "?" if data.maintainers is None else str(data.maintainers)
             if data.organization_owned:
                 maintainers += " (org)"
-            elif data.maintainer_bonus:
-                maintainers += f" (+{data.maintainer_bonus})"
-            cells.extend(
-                [row.local, data.downloads, data.age_days, maintainers, f"{data.adjustment:+d}"]
-            )
+            cells.extend([data.downloads, data.age_days, maintainers])
         cells.append(evidence(usage, incomplete))
         lines.append("|" + "|".join("?" if v is None else str(v) for v in cells) + "|")
     return "\n".join(lines)

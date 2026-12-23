@@ -8,7 +8,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 from depkiller.project import Declaration
-from depkiller.ranking import Candidate
 from depkiller.scan import Inventory, References, parse_source, scan
 
 
@@ -40,6 +39,16 @@ class DiagnosticTests(unittest.TestCase):
 
 
 class ReferenceTests(unittest.TestCase):
+    def test_imports_with_different_distribution_names(self):
+        for provider in ("pydispatcher", "pypydispatcher"):
+            deps = analyze(
+                "from OpenSSL import SSL\nfrom pydispatch import dispatcher\n"
+                "SSL.Context(method)\ndispatcher.send(signal)",
+                declared=["pyopenssl", provider],
+            )
+            self.assertEqual(deps["pyopenssl"].symbols, {"OpenSSL.SSL.Context": 1})
+            self.assertEqual(deps[provider].symbols, {"pydispatch.dispatcher.send": 1})
+
     def test_markdown_it_import_distribution(self):
         deps = analyze(
             "from markdown_it import MarkdownIt\nMarkdownIt()", declared=["markdown-it-py"]
@@ -71,7 +80,6 @@ class ReferenceTests(unittest.TestCase):
         )
         for name in ("h2", "brotli", "brotlicffi", "zstandard"):
             self.assertEqual(deps[name].flags, {"guarded"})
-            self.assertEqual(Candidate(deps[name], 88).risk, "high")
         self.assertFalse(deps["h2"].symbols)
         self.assertEqual(deps["brotli"].symbols, {"brotli.decompress": 1})
         self.assertEqual(deps["zstandard"].symbols, {"zstandard": 1, "zstandard.compress": 1})

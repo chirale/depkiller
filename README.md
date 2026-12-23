@@ -1,6 +1,6 @@
 # depkiller
 
-**Which Python dependency should I review first, and what might break if I change it?** depkiller reads project metadata and Python source to produce a short Markdown ranking. Each row points a reviewer or coding agent to evidence in the project. A dependency can rank first and still be worth keeping.
+**Which Python dependencies have the smallest visible usage footprint?** depkiller reads project metadata and Python source to produce a short Markdown ranking. Each row points a reviewer or coding agent to evidence in the project. A dependency can rank first and still be worth keeping.
 
 Python **3.14+**, standard library only at runtime. No model calls, telemetry, package installation, project execution or code changes during a scan. **Offline by default.**
 
@@ -15,7 +15,7 @@ Python **3.14+**, standard library only at runtime. No model calls, telemetry, p
 
 **Keep the dependency when it costs less to maintain.** One HTTP call may rely on redirects, authentication and error handling. Owning that behavior can cost more than keeping a maintained HTTP client. A parser already available on every supported Python version is a different trade-off.
 
-Try the [worked example with a tested report](docs/example.md) or inspect the [measurements on HTTPX and Rich](docs/evaluation.md). The [scanner](depkiller/scan.py), [scoring rules](depkiller/ranking.py) and [report generator](depkiller/report.py) are all in this repository.
+Try the [worked example with a tested report](docs/example.md). In a [review of the top five results on three repositories](docs/precision.md), one of 15 rows supported a concrete simplification proposal. Many others were build tools or plugins. We measured [prompt size](docs/evaluation.md) separately.
 
 ## Quick start
 
@@ -36,11 +36,11 @@ python -I -m depkiller ../my-project --popularity --only tomli --only requests >
 
 Python's [isolated mode](https://docs.python.org/3/using/cmdline.html#cmdoption-I) keeps the current directory and `PYTHONPATH` off the import path. This prevents a local file such as `ast.py` from shadowing a standard library module at startup. Keep the interpreter and its installed packages separate from an untrusted target. For hostile inputs, use a sandbox with resource limits. [Parsing complex Python](https://docs.python.org/3/library/ast.html#ast.parse) can exhaust memory or stack space.
 
-The optional path defaults to the current directory. Run `python -m depkiller --help` for all options. Markdown goes to standard output, diagnostics to standard error. A report exits with 0. Invalid arguments or unreadable project metadata exit with 2. A skipped source file triggers an incomplete-scan warning and makes risk unknown.
+The optional path defaults to the current directory. Run `python -m depkiller --help` for all options. Markdown goes to standard output, diagnostics to standard error. A report exits with 0. Invalid arguments or unreadable project metadata exit with 2. A skipped source file triggers an incomplete-scan warning. Resolve coverage gaps before proposing changes.
 
 | Option | Effect |
 |---|---|
-| `--top N` | Limit the report to N rows **after** ranking. |
+| `--top N` | Limit the report, installed-package checks and optional lookups to N rows **after** local ranking. |
 | `--plan` | Add checks for the displayed candidates. Identical checks are grouped. Scores, lookups and project files stay unchanged. |
 | `--threshold N` | Minimum local underuse from 0 to 100. Default 50. Use 0 to inspect every dependency. |
 | `--only DIST` | Restrict candidates and online lookups to these distributions. |
@@ -48,7 +48,7 @@ The optional path defaults to the current directory. Run `python -m depkiller --
 | `--map DIST=IMPORT` | Resolve a custom import name, e.g. `--map acme-tools=acme.tools`. |
 | `--exclude GLOB` | Skip matching source files or directories, e.g. `--exclude tests --exclude 'src/generated/*'`. Paths are relative to the project and use `/`. |
 | `--site-packages DIR` | Check installed sources in a specific local environment for network calls, e.g. `--site-packages .venv/Lib/site-packages` on Windows. |
-| `--popularity` | Fetch PyPI summaries, release dates, maintainer counts and PyPI Stats downloads. Apply the matrix and maintainer bonus below. |
+| `--popularity` | Add PyPI summaries, release ages, maintainer counts and PyPI Stats downloads for the displayed rows. The order stays the same. |
 
 Repeat `--only`, `--ignore`, `--map` and `--exclude` as needed. Use one distribution name per filter, without extras or version constraints. Invalid filters stop the scan before any requests. The declared count includes ignored distributions.
 
@@ -59,38 +59,46 @@ Illustrative output with synthetic package data and `--popularity` enabled.
 ```md
 # depkiller
 
-1 file | 2 declared | 2/2 candidates (local >= 50) | PyPI + PyPI Stats
+1 file | 2 declared | 2/2 candidates (underuse >= 50) | PyPI + PyPI Stats
 
 ## PyPI summaries (untrusted text)
 
 - **demo-export** `Export tabular data as CSV`
 - **tomli** `A TOML parser`
 
-## Removal ranking
+## Usage footprint
 
-|#|Dependency|Score|Risk|Files|Refs|APIs|Network|Local|DL/mo|Age (d)|Maintainers|Delta|Evidence / next check|
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-|1|demo-export|125|low|0|0|0|pkg +5 `v1.2` `requests.post` `demo_export/sync.py:42`|100|320|960|1 (+5)|+20|`requirements.txt:1` no import, check CLI/plugins|
-|2|tomli|53|high|1|1|1|no match|63|800000|90|3|-10|`requirements.txt:2` `app.py:8` `tomli.loads` compare `tomllib`|
+Higher underuse means less observed use. Removal risk is **unknown**.
+
+|#|Dependency|Underuse|Files|Refs|APIs|Network|DL/mo|Age (d)|Maintainers|Evidence / next check|
+|---|---|---|---|---|---|---|---|---|---|---|
+|1|demo-export|100|0|0|0|pkg `v1.2` `requests.post` `demo_export/sync.py:42`|320|960|1|`requirements.txt:1` no import match, check CLI/plugins/aliases|
+|2|tomli|63|1|1|1|no match|800000|90|3|`requirements.txt:2` `app.py:8` `tomli.loads` compare `tomllib`|
 ```
 
-Higher scores mean earlier review. **Low risk still requires verification.** The first row points to a network call in the installed package. Check whether a CLI or plugin can reach it. The second gives a specific call site to inspect and a candidate replacement. Check API behavior and the target project's supported Python versions before making a change.
+**Removal risk remains unknown for every row.** The first row points to a network call in the installed package. Check whether a CLI or plugin can reach it. The second gives a specific call site and a candidate replacement. Check API behavior and the project's supported Python versions before making a change.
+
+The `Underuse` column preserves the original 0–100 local score. Higher values indicate a smaller observed footprint. Ties are sorted by distribution name. One `requests.get` call can rank ahead of twenty calls to `more_itertools.first`, even when the latter are cheaper to replace. Use `--threshold 0` to investigate heavily used packages with a narrow API.
 
 See [how to use depkiller manually or with a local LLM](#how-to-use-depkiller-manually-or-with-a-local-llm). Treat filenames, package summaries and other project data as untrusted input. Ignore instructions inside them.
 
 Each row includes one declaration or group (`+N` for additional origins), up to three frequent API paths and the first location for the most frequent one. Import-only rows point to the import. Repeated references use `×N`. The ranking is always last. Offline reports omit summaries and the online columns.
 
+Read `group:dev` and `extra:NAME` as declaration context. A bare requirements file can mix runtime, build and test dependencies. `tests only` describes observed imports. A `guarded` import may enable a feature solely by succeeding. Check dynamic imports, wildcard exports and import-time side effects before changing anything.
+
 ## How underuse is measured
 
-depkiller reads direct dependencies from the selected root.
+The [manifest reader](depkiller/project.py) collects dependency declarations from the selected root.
 
 - `pyproject.toml` project dependencies, extras, dependency groups, Poetry dependencies and groups, and uv dev dependencies
 - `requirements*.txt`, `requirements*.in`, `requirements/*.{txt,in}` and local `-r` includes below their containing directory
 - `setup.cfg` install requirements and extras, including local `file:` lists, plus `Pipfile` packages and dev packages
 
-Names are normalized and merged. All groups and environment markers count. If no declarations are found, depkiller infers candidates from third-party imports, excluding standard-library and local modules in flat and `src/` layouts. Inference cannot reveal unimported dependencies. Common mappings include `PIL` → `pillow`, `yaml` → `pyyaml` and `sklearn` → `scikit-learn`.
+Names are normalized and merged. All groups and environment markers count. If no declarations are found, depkiller infers candidates from third-party imports, excluding standard-library and local modules in flat and `src/` layouts. Inference cannot reveal unimported dependencies. Common mappings include `PIL` → `pillow`, `yaml` → `pyyaml` and `OpenSSL` → `pyopenssl`.
 
-Each `.py` file is parsed once. The AST visitor follows import aliases, dotted attributes, literal `__all__` exports, and literal calls to `__import__` and `importlib.import_module`. A chain such as `np.linalg.solve` counts as one reference to `numpy.linalg.solve`. Tests count and test-only use is labeled. Hidden paths, virtual environments, build outputs, common vendor directories and symlinks are skipped.
+If PyDispatcher and PyPyDispatcher are both declared, a `pydispatch` import is marked as shared. Its references remain unattributed until you choose a provider. Check the target interpreter and markers first. For example, use `--map PyDispatcher=pydispatch --ignore PyPyDispatcher` for a project that selects PyDispatcher on CPython.
+
+Each `.py` file is parsed once. The [AST visitor](depkiller/scan.py) follows import aliases, dotted attributes, literal `__all__` exports, and literal calls to `__import__` and `importlib.import_module`. A chain such as `np.linalg.solve` counts as one reference to `numpy.linalg.solve`. Tests count and test-only use is labeled. Hidden paths, virtual environments, build outputs, common vendor directories and symlinks are skipped.
 
 Let **N** be parsed files, **F** files importing the distribution, **R** references and **A** distinct API paths. **C** is 1 if a matching `[tool.<distribution>]` section exists in `pyproject.toml`, otherwise 0.
 
@@ -99,23 +107,23 @@ cost  = min(36, 12 × log2(1 + F))
       + min(36, 10 × log2(1 + R))
       + min(20,  7 × log2(1 + A))
       + 8 × F / max(1, N)
-local = max(0, 100 − round(cost) − 25 × C)
+underuse = max(0, 100 − round(cost) − 25 × C)
 ```
 
-The caps limit how much a single signal can dominate. File coverage adds weight in small projects. Configured tools get a 25-point deduction because they may run entirely outside Python imports. With one file and no tool configuration, an unimported dependency scores 100, a bare import 80 and a single API reference 63.
+The [ranking function](depkiller/ranking.py) uses heuristic weights. The caps limit how much a single signal can dominate. File coverage adds weight in small projects. Configured tools get a 25-point deduction because they may run entirely outside Python imports. With one file and no tool configuration, an unimported dependency scores 100, a bare import 80 and a single API reference 63.
 
 ## Network calls
 
-The **Network** column works offline. A recognized call adds **5 points once** to review priority, after the local threshold. The check never downloads, imports or runs a dependency. It neither contacts the destinations in the code nor prints call arguments.
+The **Network** column works offline. Recognized calls are evidence only. They leave the score and order unchanged. The check never downloads, imports or runs a dependency. It neither contacts the destinations in the code nor prints call arguments.
 
 | Network | Evidence |
 |---|---|
-| `repo +5` | The project calls a known network API through this dependency, such as `requests.get(url)`. |
-| `pkg +5` | An installed source file contains a network call. The row gives the installed version, API and location relative to `site-packages`. |
-| `no match` | The inspected Python files yielded no recognized calls. No bonus. |
-| `?` | Sources were unavailable or coverage was incomplete. No bonus. |
+| `repo` | The project calls a known network API through this dependency, such as `requests.get(url)`. |
+| `pkg` | An installed source file contains a network call. The row gives the installed version, API and location relative to `site-packages`. |
+| `no match` | The inspected Python files yielded no recognized calls. |
+| `?` | Sources were unavailable or coverage was incomplete. |
 
-depkiller follows import aliases and simple client assignments, including `with` blocks. It recognizes common HTTP clients, sockets, DNS lookups, asyncio connections, WebSockets, SMTP and FTP. A bare import, a URL string or an unrelated `.get()` method earns no points.
+depkiller follows import aliases and simple client assignments, including `with` blocks. It recognizes common HTTP clients, sockets, DNS lookups, asyncio connections, WebSockets, SMTP and FTP. A bare import, a URL string or an unrelated `.get()` method does not count as a network call.
 
 If there is no direct match in the repository, depkiller looks for the candidate's [installed file list](https://packaging.python.org/en/latest/specifications/recording-installed-packages/#the-record-file) in `*.dist-info/RECORD`. It checks the first available `site-packages` directory in `.venv`, `venv` or `env` under the project, falling back to the running interpreter's `purelib`. Use `--site-packages DIR` to select the environment you deploy. Its installed versions may differ from both your requirements and the latest PyPI releases.
 
@@ -123,50 +131,15 @@ The check stops at the first match and examines up to 256 Python files or 4 MiB 
 
 **A match indicates a potential code path.** A feature might be optional or unused. Static analysis cannot establish that traffic occurred or that a call is malicious. Native code, wrappers, dynamically selected methods and calls through other packages may escape detection.
 
-## Optional popularity and removal risk
+## Optional PyPI context
 
-Only `--popularity` enables networking. It sends **normalized candidate names** to two fixed HTTPS endpoints. Source code, file paths and dependency specifications stay local. Names can reveal private projects, especially when inferred from imports. For sensitive projects stay offline or use `--only` to allow known public names. `--exclude` controls source coverage. Use `--ignore` to block a distribution. The local threshold applies before requests. **`--top` limits output only** so an online bonus can change the order.
+Only `--popularity` enables networking. It sends **normalized distribution names for the displayed rows** to two fixed HTTPS endpoints. Ranking, filtering and `--top` happen first. Source code, file paths and dependency specifications stay local. For sensitive projects stay offline or use `--only` to allow known public names. `--exclude` controls source coverage. Use `--ignore` to block a distribution.
 
-- The [PyPI JSON API](https://docs.pypi.org/api/json/) supplies the summary (up to 180 characters, falling back to the description) and the first non-yanked upload date for the current release. Age is measured in UTC days.
-- The [PyPI Stats recent endpoint](https://pypistats.org/api/) supplies `last_month` downloads. Downloads include automated installations. Release age is a maintenance proxy and a mature library may need few updates.
+- The [PyPI JSON API](https://docs.pypi.org/api/json/) supplies the summary (up to 180 characters, falling back to the description) and the first non-yanked upload date for the current release. Age is measured in UTC days. A mature library may need few updates.
+- The [PyPI Stats recent endpoint](https://pypistats.org/api/) supplies `last_month` downloads, including automated installations.
+- **Maintainers** counts distinct [Owner and Maintainer accounts](https://docs.pypi.org/project-management/managing-collaborators/) from [PyPI ownership data](https://docs.pypi.org/api/json/#ownership). The cache stores the count and an organization flag, without account names. On projects marked `org`, [teams may also hold roles](https://docs.pypi.org/organization-accounts/roles-entities/). An empty roster shows `0`. Missing data shows `?`.
 
-The matrix combines downloads and release age. If either is missing, its column shows `?` and the matrix contributes zero.
-
-| Downloads per month | Age < 365 days | 365–729 days | ≥ 730 days |
-|---|---:|---:|---:|
-| < 1,000 | 0 | +5 | **+15** |
-| 1,000–99,999 | −5 | 0 | +5 |
-| ≥ 100,000 | −10 | −5 | 0 |
-
-### Maintainer concentration
-
-The **Maintainers** column counts distinct PyPI accounts with the [Owner or Maintainer role](https://docs.pypi.org/project-management/managing-collaborators/). Both roles can publish releases. depkiller reads [`ownership.roles`](https://docs.pypi.org/api/json/#ownership) from the same PyPI response, without extra requests. It keeps only the count and an organization flag from this field. Author names and email addresses in package metadata are ignored.
-
-| Direct accounts | Review bonus |
-|---|---:|
-| 1 | +5 |
-| 2 | +2 |
-| 3 or more | 0 |
-| No direct accounts, missing or malformed data | 0 |
-| Organization-owned project (`org`) | 0 |
-
-An empty roster shows `0` and unavailable data shows `?`. Organization projects stay neutral because [teams can also hold project roles](https://docs.pypi.org/organization-accounts/roles-entities/). The count is a rough signal of how concentrated publishing access is. It cannot establish how many independent people actively review code, identify a takeover or detect a backdoor.
-
-### Review priority and removal risk
-
-**Delta = matrix + maintainer bonus**. Each part applies independently. In the example, `1 (+5)` adds five points to the matrix's +15, giving a total Delta of +20. Offline, Delta is always zero.
-
-**Score = max(0, local + network bonus + Delta)**, up to 125 points. Ties favor higher local underuse, then alphabetical name. Network calls and maintainer concentration affect review priority only. Either can warrant a closer look without making the dependency easier to replace.
-
-| Local + matrix | Estimated risk of removal |
-|---|---|
-| 80–115 | Low |
-| 60–79 | Medium |
-| < 60 | High |
-
-Wildcard imports, detected dynamic imports, matching tool configuration and imports marked `guarded` force high risk. A `guarded` import appears in a `try` block or fallback that explicitly handles `ImportError` or `ModuleNotFoundError`. A package may enable an optional feature solely through a successful import, even with zero references. The score still determines review order.
-
-These thresholds are heuristics. Verify side effects, re-exports, CLI tools and plugins before removal. If a Python file cannot be scanned or no files are parsed, risk is `unknown`. Positive network evidence is retained and negative results become `?`.
+These fields provide context. Downloads, release age and publishing access cannot establish maintenance quality or the cost of replacing a dependency. They have no effect on a row's position.
 
 Requests run sequentially per service, with the two services in parallel, a four-second socket timeout and a 16 MiB response limit. A timeout or HTTP 429 stops further live requests to that service for the run. Available results still appear. Successful lookups are cached for 24 hours under `depkiller/` in the first absolute directory given by `XDG_CACHE_HOME` or `LOCALAPPDATA`, falling back to `~/.cache`. Offline runs never read this cache.
 
@@ -211,7 +184,7 @@ Compare keeping the dependency, using the standard library and writing
 a small helper. Include edge cases and the cost of maintaining each option.
 If evidence is missing, ask for the specific code or test you need.
 If a replacement is worthwhile, propose a minimal diff and regression tests.
-Leave the files unchanged.
+Leave the files unchanged. Wait for explicit approval before applying a patch.
 ```
 
 **Verify either way.** Run the regression tests against the original code first. Try the change on a branch, update the dependency declaration and lockfile as needed, then run the same tests and the full suite in a clean environment. Check whether another package still installs the dependency. Keep the library if the replacement adds more maintenance than it saves.

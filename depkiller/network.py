@@ -11,10 +11,6 @@ class Network:
     site: str = ""
     version: str = ""
 
-    @property
-    def bonus(self) -> int:
-        return 5 if self.api else 0
-
 
 HTTP = {"get", "post", "put", "patch", "delete", "head", "options", "request"}
 CLIENTS = {

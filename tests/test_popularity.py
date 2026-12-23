@@ -99,7 +99,7 @@ class PopularityTests(unittest.TestCase):
         for _ in range(2):
             enrich([row])
             self.assertEqual(row.signals.maintainers, 1)
-            self.assertEqual(row.score, 75)
+            self.assertEqual(row.score, 70)
         get.assert_called_once_with(PYPI, "demo")
         self.assertNotIn("PrivateName", path.read_text(encoding="utf-8"))
 

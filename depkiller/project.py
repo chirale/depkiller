@@ -156,8 +156,20 @@ def declarations(root: Path) -> dict[str, Declaration]:
         for group, requirements in table(config, "dependency-groups").items():
             add_list(requirements, f"group:{group}", group=True)
         add_list(table(tool, "uv").get("dev-dependencies", []), "group:dev")
-        for name in table(poetry, "dependencies"):
-            if name.lower() != "python":
+        # Index explicit Poetry extras by distribution, preserving declaration order.
+        optional_origins = defaultdict(list)
+        for extra, members in table(poetry, "extras").items():
+            if isinstance(members, list):
+                for member in members:
+                    if isinstance(member, str):
+                        optional_origins[normalize(member)].append(f"extra:{extra}")
+        for name, spec in table(poetry, "dependencies").items():
+            if name.lower() == "python":
+                continue
+            if isinstance(spec, dict) and spec.get("optional") is True:
+                for origin in optional_origins.get(normalize(name), ["pyproject.toml (optional)"]):
+                    add(name, origin)
+            else:
                 add(name, manifest.name)
         for name in table(poetry, "dev-dependencies"):
             add(name, "group:dev")

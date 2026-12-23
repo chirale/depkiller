@@ -25,6 +25,7 @@ ALIASES = {
     "magic": "python-magic",
     "markdown_it": "markdown-it-py",
     "multipart": "python-multipart",
+    "OpenSSL": "pyopenssl",
     "PIL": "pillow",
     "psycopg2": "psycopg2-binary",
     "serial": "pyserial",
@@ -48,6 +49,7 @@ class Usage:
     first_import: str = ""
     tests_only: bool = True
     network: Network = field(default_factory=Network)
+    shared_import: str = ""
 
     def imported(self, path: str, line: int, test: bool) -> None:
         self.files.add(path)
@@ -84,6 +86,15 @@ class Inventory:
         }
         if "opencv-python-headless" in declared and "opencv-python" not in declared:
             self.aliases["cv2"] = "opencv-python-headless"
+        # Both packages provide pydispatch, often under different platform markers.
+        # Do not let an ignore filter decide which one owns the imports.
+        self.shared: dict[str, set[str]] = {}
+        providers = {"pydispatcher", "pypydispatcher"} & declared.keys()
+        if providers and "pydispatch" not in declared:
+            if len(providers) == 1:
+                self.aliases["pydispatch"] = next(iter(providers))
+            else:
+                self.shared["pydispatch"] = providers
         for name in declared:
             if "-" in name and name.partition("-")[0] not in declared:
                 self.aliases.setdefault(name.replace("-", "."), name)
@@ -96,6 +107,11 @@ class Inventory:
             prefix = prefix.rpartition(".")[0]
         # A local namespace can also contain third-party subpackages.
         if top in self.local and prefix not in self.mappings:
+            return None
+        if not prefix and top in self.shared:
+            for provider in self.shared[top]:
+                if provider in self.usage:
+                    self.usage[provider].shared_import = top
             return None
         name = self.aliases.get(prefix, normalize(top))
         if name in self.ignored:

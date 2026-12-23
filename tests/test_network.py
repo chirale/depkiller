@@ -10,7 +10,7 @@ from unittest.mock import patch
 from depkiller.cli import main
 from depkiller.installed import inspect_installed, package_directory, safe_file
 from depkiller.network import Network
-from depkiller.ranking import Candidate, Signals, rank
+from depkiller.ranking import Candidate, rank
 from depkiller.scan import References, Usage
 
 
@@ -43,7 +43,7 @@ class NetworkTests(unittest.TestCase):
                 result = detect(source)
                 self.assertEqual(result.api, expected)
                 self.assertEqual(result.site, f"client.py:{len(source.splitlines())}")
-                self.assertEqual(result.bonus, 5)
+                self.assertEqual(result.source, "pkg")
 
     def test_avoid_false_positives(self):
         for source in [
@@ -65,18 +65,15 @@ class NetworkTests(unittest.TestCase):
             "# requests.get(url)\ntext = 'socket.create_connection(addr)'",
         ]:
             with self.subTest(source=source):
-                self.assertEqual(detect(source).bonus, 0)
+                self.assertFalse(detect(source).api)
 
-    def test_priority_and_removal_risk_are_separate(self):
-        dep = Usage("networked", [], network=Network("pkg", "httpx.get", "app.py:3"))
-        row = Candidate(dep, 55)
+    def test_network_evidence_does_not_change_rank(self):
         other = Candidate(Usage("other", []), 59)
-        self.assertEqual(rank([other, row]), [row, other])
-        self.assertEqual(row.score, 60)
-        self.assertEqual(row.risk, "high")
-        row.signals = Signals(downloads=20, age_days=800, maintainers=1)
-        self.assertEqual(row.score, 80)
-        self.assertEqual(row.risk, "medium")
+        for source in ("repo", "pkg"):
+            dep = Usage("networked", [], network=Network(source, "httpx.get", "app.py:3"))
+            row = Candidate(dep, 55)
+            self.assertEqual(rank([row, other]), [other, row])
+            self.assertEqual(row.score, 55)
 
 
 class InstalledTests(unittest.TestCase):
@@ -118,7 +115,7 @@ class InstalledTests(unittest.TestCase):
         self.assertEqual(package_directory(self.root), self.site)
         out = self.run_cli("--top", "1")
         self.assertIn("1 file | 2 declared", out)
-        self.assertIn("|my-tool|105|low|0|0|0|pkg +5", out)
+        self.assertIn("|my-tool|100|0|0|0|pkg ", out)
         self.assertIn("v1.0", out)
         self.assertIn("requests.post", out)
         self.assertIn("custom/api.py:2", out)
@@ -127,14 +124,23 @@ class InstalledTests(unittest.TestCase):
         dns.assert_not_called()
         connect.assert_not_called()
 
-    def test_direct_call_needs_no_install_and_does_not_stack(self):
+    def test_top_limits_installed_checks_after_ranking(self):
+        (self.root / "app.py").write_text("import my_tool", encoding="utf-8")
+        with patch("depkiller.cli.inspect_installed") as inspect:
+            out = self.run_cli("--top", "1")
+        inspect.assert_called_once()
+        self.assertEqual([usage.name for usage in inspect.call_args.args[1]], ["other"])
+        self.assertIn("1/2 candidates", out)
+        self.assertIn("|1|other|100|", out)
+
+    def test_direct_call_needs_no_install_and_leaves_underuse_unchanged(self):
         (self.root / "app.py").write_text(
             "from requests import get as fetch\nfetch(url)\nfetch(url)", encoding="utf-8"
         )
         self.package({"custom/__init__.py": "import socket\nsocket.create_connection(addr)"})
         with patch("depkiller.installed.inspect_record") as check:
             out = self.run_cli("--only", "my-tool", "--map", "my-tool=requests")
-        self.assertIn("|my-tool|62|high|1|2|1|repo +5|", out)
+        self.assertIn("|my-tool|57|1|2|1|repo|", out)
         self.assertIn("app.py:2", out)
         self.assertEqual(out.count("requests.get"), 1)
         check.assert_not_called()
@@ -152,8 +158,8 @@ class InstalledTests(unittest.TestCase):
         )
         out = self.run_cli("--site-packages", str(self.site))
         self.assertIn("1 file | 2 declared", out)
-        self.assertIn("|my-tool|100|low|0|0|0|no match|", out)
-        self.assertIn("|other|100|low|0|0|0|?|", out)
+        self.assertIn("|my-tool|100|0|0|0|no match|", out)
+        self.assertIn("|other|100|0|0|0|?|", out)
 
     def test_partial_or_unsupported_source_is_unknown(self):
         for files in [
@@ -165,12 +171,12 @@ class InstalledTests(unittest.TestCase):
         ]:
             with self.subTest(files=files):
                 self.package(files)
-                self.assertIn("|my-tool|100|low|0|0|0|?|", self.run_cli())
+                self.assertIn("|my-tool|100|0|0|0|?|", self.run_cli())
 
     def test_source_limits_and_selection(self):
         self.package({"a.py": "pass", "b.py": "import requests\nrequests.post(url)"})
         with patch("depkiller.installed.MAX_FILES", 1):
-            self.assertIn("|my-tool|100|low|0|0|0|?|", self.run_cli())
+            self.assertIn("|my-tool|100|0|0|0|?|", self.run_cli())
         with patch("depkiller.installed.inspect_record") as check:
             self.run_cli("--ignore", "my-tool")
             self.run_cli("--only", "other")
@@ -181,7 +187,7 @@ class InstalledTests(unittest.TestCase):
     def test_linked_source_directories_are_not_followed(self):
         self.package({"custom/api.py": "import requests\nrequests.post(url)"})
         with patch("depkiller.project.linked", side_effect=lambda path: path.name == "custom"):
-            self.assertIn("|my-tool|100|low|0|0|0|?|", self.run_cli())
+            self.assertIn("|my-tool|100|0|0|0|?|", self.run_cli())
 
     def test_windows_layout_and_path_boundaries(self):
         windows = self.root / ".venv" / "Lib" / "site-packages"

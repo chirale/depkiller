@@ -28,7 +28,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m depkiller",
         allow_abbrev=False,
-        description="Rank direct Python dependencies for review and flag potential network calls. "
+        description="Rank direct Python dependencies by observed usage footprint. "
+        "Replacement cost and removal risk remain unknown. "
         "Offline by default. Never runs, rewrites or removes code. "
         "Does not resolve transitive dependencies.",
     )
@@ -49,8 +50,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--popularity",
         action="store_true",
-        help="send candidate names to PyPI and PyPI Stats for summaries, "
-        "release age, maintainer counts and monthly downloads (24h cache)",
+        help="send displayed names to PyPI and PyPI Stats for context only "
+        "(24h cache, no effect on ranking)",
     )
     parser.add_argument(
         "--threshold",
@@ -60,7 +61,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="minimum local underuse, 0 to 100 (default: 50)",
     )
     parser.add_argument(
-        "--top", type=int, metavar="N", help="show only the first N results after ranking"
+        "--top",
+        type=int,
+        metavar="N",
+        help="limit results and optional lookups to the first N rows",
     )
     parser.add_argument(
         "--plan",
@@ -132,21 +136,24 @@ def main(argv: list[str] | None = None) -> int:
         score = underuse(usage, files)
         if score >= args.threshold:
             candidates.append(Candidate(usage, score))
-    inspect_installed(site, [candidate.usage for candidate in candidates])
+    # Rank before enrichment so the installed environment and external services
+    # cannot change the shortlist or receive names outside the displayed rows.
+    shown = rank(candidates)[: args.top]
+    inspect_installed(site, [candidate.usage for candidate in shown])
     if args.popularity:
         from .popularity import enrich
 
-        enrich(candidates)
+        enrich(shown)
     print(
         markdown(
-            rank(candidates),
+            shown,
             files=files,
             skipped=skipped,
             dependencies=len(declared) if declared else len(inventory.usage),
             inferred=inventory.infer,
             threshold=args.threshold,
             popularity=args.popularity,
-            top=args.top,
+            candidate_count=len(candidates),
             plan=args.plan,
         )
     )

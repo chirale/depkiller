@@ -57,22 +57,24 @@ python -m depkiller ../depkiller-demo --site-packages ../depkiller-demo/empty
 ```md
 # depkiller
 
-1 file | 4 declared | 4/4 candidates (local >= 50) | offline
+1 file | 4 declared | 4/4 candidates (underuse >= 50) | offline
 
-## Removal ranking
+## Usage footprint
 
-|#|Dependency|Score|Risk|Files|Refs|APIs|Network|Evidence / next check|
-|---|---|---|---|---|---|---|---|---|
-|1|ruff|100|low|0|0|0|?|`group:dev` no import, check CLI/plugins|
-|2|requests|68|medium|1|1|1|repo +5|`pyproject.toml` `app.py:12` `requests.get` compare `urllib.request`|
-|3|rich|63|high|1|1|1|?|`extra:color` guarded `app.py:13` `rich.print`|
-|4|tomli|63|medium|1|1|1|?|`pyproject.toml` `app.py:11` `tomli.loads` compare `tomllib`|
+Higher underuse means less observed use. Removal risk is **unknown**.
+
+|#|Dependency|Underuse|Files|Refs|APIs|Network|Evidence / next check|
+|---|---|---|---|---|---|---|---|
+|1|ruff|100|0|0|0|?|`group:dev` no import match, check CLI/plugins/aliases|
+|2|requests|63|1|1|1|repo|`pyproject.toml` `app.py:12` `requests.get` compare `urllib.request`|
+|3|rich|63|1|1|1|?|`extra:color` guarded `app.py:13` `rich.print`|
+|4|tomli|63|1|1|1|?|`pyproject.toml` `app.py:11` `tomli.loads` compare `tomllib`|
 ```
 
 ## Decide what to check
 
 - **Investigate Ruff.** Look for `ruff check` in CI, hooks and developer scripts. A CLI can be essential with zero imports.
-- **Keep Requests** until tests cover timeouts, redirects and HTTP errors. The network bonus identifies a call site. A `?` means installed sources were unavailable.
+- **Keep Requests** until tests cover timeouts, redirects and HTTP errors. The network column identifies a call site without changing the order. A `?` means installed sources were unavailable.
 - **Keep Rich** while the `color` extra is supported. The fallback keeps plain output working, so test both modes.
 - **Compare Tomli with [`tomllib`](https://docs.python.org/3/library/tomllib.html).** The Python version floor allows the standard library parser. Check valid and invalid configuration files on each supported Python version before changing the dependency.
 

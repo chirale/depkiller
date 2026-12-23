@@ -4,16 +4,16 @@ We scanned the source distributions of [HTTPX 0.28.1](https://pypi.org/project/h
 
 | Project | Python files | All Python + manifest | Import lines + manifest | All rows | Top 5 | Top 5 with plan |
 |---|---:|---:|---:|---:|---:|---:|
-| HTTPX | 60 | 135,053 | 3,178 | 657 | 277 | 371 |
-| Rich | 78 | 235,517 | 6,068 | 466 | 226 | 304 |
+| HTTPX | 60 | 135,053 | 3,178 | 646 | 280 | 374 |
+| Rich | 78 | 235,517 | 6,068 | 473 | 244 | 322 |
 
-The last five columns count input tokens using `o200k_base`. Compared with just the import lines and `pyproject.toml`, the five-row report was **91.3% shorter for HTTPX** and **96.3% shorter for Rich**. A full ranking with `--threshold 0` covered all 12 and 10 declared dependencies respectively.
+The last five columns count input tokens using `o200k_base`. Compared with just the import lines and `pyproject.toml`, the five-row report was **91.2% shorter for HTTPX** and **96.0% shorter for Rich**. A full ranking with `--threshold 0` covered all 12 and 10 declared dependencies respectively. The [Precision@5 review](precision.md) uses full repositories, which also include development tools, scripts and CI configuration.
 
 The inputs carry different information. The shortlist omits lower-ranked packages, branches and call arguments. Opening files, testing a change and generating a response can add more tokens. An agent already reading just a few relevant lines may gain little. These measurements do not establish an end-to-end energy or emissions saving.
 
 ## What the rows reveal
 
-- **HTTPX** checks for `h2` when HTTP/2 is enabled. The import at `httpx/_client.py:678` has no later API references. The `guarded` flag raises removal risk to high. Removing the extra could break HTTP/2 while ordinary requests keep working.
+- **HTTPX** checks for `h2` when HTTP/2 is enabled. The import at `httpx/_client.py:678` has no later API references. The `guarded` flag points to an optional feature. Removing the extra could break HTTP/2 while ordinary requests keep working.
 - **Rich** imports `markdown_it` from the distribution `markdown-it-py`. The scanner found 11 references in one file. Its local score of 41 falls below the default threshold. Use `--only markdown-it-py --threshold 0` to see why it was left out.
 
 These are checks of concrete behavior on two releases. They cannot establish precision across all Python projects. To evaluate a proposed removal, record the affected feature, compare baseline and changed tests on supported interpreters, inspect both resolved environments and estimate who would own the replacement. Keeping a library is a useful outcome.
