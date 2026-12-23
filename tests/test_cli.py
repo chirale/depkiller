@@ -159,6 +159,44 @@ class ProjectTests(unittest.TestCase):
         self.assertNotIn("|b|", out)
 
     @patch("depkiller.popularity.enrich")
+    def test_excluded_local_modules_do_not_become_online_candidates(self, enrich):
+        self.write("app.py", "import internal, private_lib, tools, public_pkg")
+        self.write("internal.py", "import hidden")
+        self.write("src/private_lib/__init__.py", "import hidden")
+        self.write("tools/tasks.py", "import hidden")
+        out, _ = self.run_cli(
+            "--popularity",
+            "--exclude",
+            "internal.py",
+            "--exclude",
+            "src/private_lib",
+            "--exclude",
+            "tools/*",
+        )
+        self.assertIn("1 file | 1 inferred", out)
+        self.assertEqual([c.usage.name for c in enrich.call_args.args[0]], ["public-pkg"])
+
+    @patch("depkiller.popularity.enrich")
+    def test_invalid_filters_fail_before_online_lookups(self, enrich):
+        self.write("requirements.txt", "internal_lib\npublic")
+        self.write("app.py", "pass")
+        for option in ("--ignore", "--only"):
+            for name in ("", "internal-lib>=1", "internal_lib[cli]", "internal-lib,public"):
+                with self.subTest(option=option, name=name), self.assertRaises(SystemExit) as exc:
+                    self.run_cli("--popularity", option, name)
+                self.assertEqual(exc.exception.code, 2)
+        enrich.assert_not_called()
+        out, _ = self.run_cli(
+            "--popularity", "--only", "internal-lib", "--only", "public", "--ignore", "INTERNAL.Lib"
+        )
+        self.assertEqual([c.usage.name for c in enrich.call_args.args[0]], ["public"])
+        self.assertNotIn("internal", out)
+        out, _ = self.run_cli("--ignore", "internal_lib", "--ignore", "public")
+        self.assertIn("2 declared", out)
+        self.assertIn("No candidates.", out)
+        self.assertNotIn("internal", out)
+
+    @patch("depkiller.popularity.enrich")
     @patch("socket.socket.connect", side_effect=AssertionError("network access"))
     @patch("socket.getaddrinfo", side_effect=AssertionError("DNS access"))
     def test_offline_is_default_and_flag_must_be_explicit(self, dns, connect, enrich):
@@ -280,6 +318,31 @@ class ProjectTests(unittest.TestCase):
         self.assertNotIn("broken.py", out)
         self.assertIn("Incomplete scan", out)
         self.assertIn("|rare|63|unknown|", out)
+
+    def test_incomplete_scan_preserves_positive_evidence_only(self):
+        self.write("requirements.txt", "rare\nrequests")
+        self.write("app.py", "import requests\nrequests.get(url)")
+        self.write("broken.py", "if True")
+        self.write("deps/rare-1.0.dist-info/RECORD", "rare.py,,")
+        self.write("deps/rare.py", "pass")
+        out, _ = self.run_cli("--site-packages", str(self.root / "deps"))
+        self.assertIn("|rare|100|unknown|0|0|0|?|", out)
+        self.assertIn("|requests|68|unknown|1|1|1|repo +5|", out)
+        self.assertNotIn("no import", out)
+        self.assertNotIn("no match", out)
+
+    def test_bad_metadata_diagnostics(self):
+        self.write("setup.cfg", "https://private.example/confidential")
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as exc:
+            main([str(self.root)])
+        self.assertEqual(exc.exception.code, 2)
+        self.assertIn("setup.cfg", err.getvalue())
+        self.assertNotIn("confidential", err.getvalue())
+        with patch("depkiller.cli.declarations", side_effect=RecursionError):
+            with self.assertRaises(SystemExit) as exc:
+                self.run_cli()
+            self.assertEqual(exc.exception.code, 2)
 
     def test_empty_and_invalid_input(self):
         out, _ = self.run_cli()

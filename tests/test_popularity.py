@@ -10,8 +10,10 @@ from unittest.mock import patch
 
 from depkiller.popularity import (
     MAX_BYTES,
+    MAX_CACHE_BYTES,
     PYPI,
     STATS,
+    cache_directory,
     download_data,
     enrich,
     lookup,
@@ -44,6 +46,8 @@ class PopularityTests(unittest.TestCase):
         self.assertEqual(data["released"], "2024-10-28")
         self.assertTrue(data["summary"].startswith("one two "))
         self.assertEqual(len(data["summary"]), 180)
+        blank = {"info": {"summary": "  ", "description": "fallback text"}}
+        self.assertEqual(project_data(blank)["summary"], "fallback text")
         self.assertIsNone(project_data({})["released"])
         for count in [-1, "123", True, None]:
             with self.assertRaises(ValueError):
@@ -113,7 +117,26 @@ class PopularityTests(unittest.TestCase):
         response.status = 302
         with self.assertRaises(HTTPException):
             request(PYPI, "demo")
-        self.assertEqual(conn.close.call_count, 3)
+        response.status = 200
+        with patch("depkiller.popularity.MAX_BYTES", 4), self.assertRaises(ValueError):
+            request(PYPI, "demo")
+        self.assertEqual(conn.close.call_count, 4)
+
+    @patch("depkiller.popularity.HTTPSConnection")
+    def test_only_normalized_names_and_expected_hosts_reach_network_or_cache(self, https):
+        for host, name in [
+            ("other.invalid", "demo"),
+            (PYPI, "demo?a=b"),
+            (STATS, "demo/other"),
+            (PYPI, "My_Private_Package"),
+        ]:
+            with self.subTest(host=host, name=name):
+                with self.assertRaises(ValueError):
+                    request(host, name)
+                with self.assertRaises(ValueError):
+                    lookup(host, [name], self.cache)
+        https.assert_not_called()
+        self.assertEqual(list(self.cache.iterdir()), [])
 
     @patch("depkiller.popularity.request")
     def test_timeout_and_partial_data_preserve_local_result(self, get):
@@ -143,6 +166,13 @@ class PopularityTests(unittest.TestCase):
             self.assertEqual(lookup(STATS, ["a", "b", "c", "d"], self.cache), {})
         self.assertEqual(get.call_count, 3)
 
+    @patch("depkiller.popularity.request", side_effect=HTTPException("bad\nresponse"))
+    def test_diagnostics_do_not_echo_arbitrary_http_text(self, get):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(lookup(STATS, ["demo"], self.cache), {})
+        self.assertEqual(err.getvalue(), f"{STATS}: 1 unavailable (HTTPException)\n")
+
     @patch("depkiller.popularity.request")
     def test_invalid_or_expired_cache_is_replaced(self, get):
         path = self.cache / f"{STATS}-demo.json"
@@ -153,6 +183,53 @@ class PopularityTests(unittest.TestCase):
         get.return_value = {"data": {"last_month": 100}}
         self.assertEqual(lookup(STATS, ["demo"], self.cache), {"demo": {"downloads": 100}})
         self.assertEqual(get.call_count, 2)
+
+    @patch("depkiller.popularity.request", return_value={"data": {"last_month": 99}})
+    def test_malformed_deep_or_oversized_cache_is_ignored(self, get):
+        path = self.cache / f"{STATS}-demo.json"
+        for content in [
+            "{}",
+            '{"downloads":true}',
+            "[" * 2000 + "]" * 2000,
+            '{"downloads":2}' + " " * MAX_CACHE_BYTES,
+        ]:
+            path.write_text(content, encoding="utf-8")
+            self.assertEqual(lookup(STATS, ["demo"], self.cache), {"demo": {"downloads": 99}})
+        self.assertEqual(get.call_count, 4)
+
+    @patch("depkiller.popularity.request", return_value={"data": {"last_month": 99}})
+    def test_refresh_replaces_the_file_instead_of_truncating_it(self, get):
+        path = self.cache / f"{STATS}-demo.json"
+        path.write_text("stale", encoding="utf-8")
+        original = path.stat()
+        for _ in range(2):
+            self.assertEqual(lookup(STATS, ["demo"], self.cache), {"demo": {"downloads": 99}})
+        self.assertFalse(os.path.samestat(original, path.stat()))
+        get.assert_called_once()
+
+    @patch("depkiller.popularity.request", return_value={"data": {"last_month": 99}})
+    def test_linked_cache_directory_is_skipped(self, get):
+        with patch.object(Path, "is_symlink", return_value=True):
+            self.assertEqual(lookup(STATS, ["demo"], self.cache), {"demo": {"downloads": 99}})
+        self.assertEqual(list(self.cache.iterdir()), [])
+
+    @patch("depkiller.popularity.request", return_value={"data": {"last_month": 99}})
+    def test_failed_write_preserves_old_cache_and_returns_live_data(self, get):
+        path = self.cache / f"{STATS}-demo.json"
+        path.write_text("stale", encoding="utf-8")
+        with patch.object(Path, "replace", side_effect=PermissionError):
+            self.assertEqual(lookup(STATS, ["demo"], self.cache), {"demo": {"downloads": 99}})
+        self.assertEqual(path.read_text(encoding="utf-8"), "stale")
+        self.assertEqual(list(self.cache.iterdir()), [path])
+
+    def test_cache_paths_cannot_be_relative_to_scanned_project(self):
+        with patch.dict(os.environ, XDG_CACHE_HOME=".", LOCALAPPDATA=str(self.cache)):
+            self.assertEqual(cache_directory(), self.cache / "depkiller")
+        with (
+            patch.dict(os.environ, clear=True),
+            patch.object(Path, "home", side_effect=RuntimeError),
+        ):
+            self.assertIsNone(cache_directory())
 
     @patch("depkiller.popularity.request", return_value={})
     def test_metadata_missing_is_neutral(self, get):

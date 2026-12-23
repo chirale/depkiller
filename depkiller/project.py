@@ -3,7 +3,8 @@
 import os
 import re
 import tomllib
-from collections import defaultdict
+from collections import defaultdict, deque
+from collections.abc import Iterator
 from configparser import ConfigParser
 from configparser import Error as ConfigError
 from dataclasses import dataclass, field
@@ -30,10 +31,86 @@ def normalize(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def linked(path: Path) -> bool:
+    return path.is_symlink() or path.is_junction()
+
+
+def safe_file(base: Path, relative: Path) -> Path | None:
+    """Keep local includes and RECORD entries below their containing directory."""
+    if (
+        relative.anchor
+        or ".." in relative.parts
+        or ":" in str(relative)
+        or "\0" in str(relative)
+        or (os.name == "nt" and os.path.isreserved(relative))
+    ):
+        return None
+    # Check each component before probing anything below a link or junction.
+    path = base
+    for part in relative.parts:
+        path /= part
+        if linked(path):
+            return None
+    return path if path.is_file(follow_symlinks=False) else None
+
+
+def requirement_lines(path: Path) -> Iterator[tuple[int, str]]:
+    """Join pip continuations before extracting a name, keeping the first line number."""
+    parts = []
+    with path.open(encoding="utf-8-sig") as stream:
+        for number, line in enumerate(stream, 1):
+            if not parts:
+                start = number
+            line = line.rstrip()
+            if line.endswith("\\") and not line.lstrip().startswith("#"):
+                parts.append(line[:-1])
+                continue
+            parts.append(line)
+            yield start, "".join(parts).partition("#")[0].strip()
+            parts.clear()
+    if parts:
+        yield start, "".join(parts).partition("#")[0].strip()
+
+
+def requirement_entries(root: Path) -> Iterator[tuple[str, str]]:
+    """Follow local -r includes once each, including deep chains and cycles."""
+    pending = deque()
+    for folder in (root, root / "requirements"):
+        if linked(folder):
+            continue
+        for path in sorted(folder.glob("requirements*" if folder == root else "*")):
+            if path.suffix in {".txt", ".in"}:
+                pending.append(path)
+
+    seen = set()
+    while pending:
+        path = pending.popleft()
+        if path in seen or not path.is_file(follow_symlinks=False):
+            continue
+        seen.add(path)
+        for number, line in requirement_lines(path):
+            include = re.fullmatch(r"(?:-r\s*|--requirement[=\s]+)(.+)", line)
+            if include:
+                relative = Path(include[1].strip("'\""))
+                if child := safe_file(path.parent, relative):
+                    pending.append(child)
+                continue
+            # A bare archive filename can look like a distribution name.
+            if line.lower().endswith((".whl", ".tar.gz", ".tar.bz2", ".zip")) and NAME.fullmatch(
+                line
+            ):
+                continue
+            yield line, f"{path.relative_to(root).as_posix()}:{number}"
+
+
 @dataclass
 class Declaration:
     origins: list[str] = field(default_factory=list)
     tool: str = ""
+
+
+class MetadataError(ValueError):
+    """A project manifest contains invalid dependency metadata."""
 
 
 def declarations(root: Path) -> dict[str, Declaration]:
@@ -44,25 +121,30 @@ def declarations(root: Path) -> dict[str, Declaration]:
     poetry = {}
 
     def add(requirement: str, origin: str) -> None:
-        if isinstance(requirement, str) and (match := REQUIREMENT.match(requirement.strip())):
+        if match := REQUIREMENT.match(requirement.strip()):
             origins = sources[normalize(match[1])].origins
             if origin not in origins:
                 origins.append(origin)
 
-    def add_list(requirements: list, origin: str) -> None:
+    def add_list(requirements: list, origin: str, *, group: bool = False) -> None:
         if not isinstance(requirements, list):
-            raise ValueError(f"Expected a list of dependencies in {origin}")
+            raise MetadataError(f"Expected a list of dependencies in {origin}")
         for req in requirements:
+            if group and isinstance(req, dict) and isinstance(req.get("include-group"), str):
+                # All dependency groups are scanned separately.
+                continue
+            if not isinstance(req, str):
+                raise MetadataError(f"Expected a dependency name in {origin}")
             add(req, origin)
 
     def table(data: dict, key: str) -> dict:
         value = data.get(key, {})
         if not isinstance(value, dict):
-            raise ValueError(f"Expected a table for {key}")
+            raise MetadataError(f"Expected a table for {key}")
         return value
 
     manifest = root / "pyproject.toml"
-    if manifest.is_file() and not manifest.is_symlink():
+    if manifest.is_file(follow_symlinks=False):
         with manifest.open("rb") as stream:
             config = tomllib.load(stream)
         project = table(config, "project")
@@ -72,7 +154,7 @@ def declarations(root: Path) -> dict[str, Declaration]:
         for extra, requirements in table(project, "optional-dependencies").items():
             add_list(requirements, f"extra:{extra}")
         for group, requirements in table(config, "dependency-groups").items():
-            add_list(requirements, f"group:{group}")
+            add_list(requirements, f"group:{group}", group=True)
         add_list(table(tool, "uv").get("dev-dependencies", []), "group:dev")
         for name in table(poetry, "dependencies"):
             if name.lower() != "python":
@@ -85,54 +167,45 @@ def declarations(root: Path) -> dict[str, Declaration]:
                 add(name, f"group:{group}")
 
     setup = root / "setup.cfg"
-    if setup.is_file() and not setup.is_symlink():
+    setup_name = None
+    if setup.is_file(follow_symlinks=False):
         cfg = ConfigParser(interpolation=None, strict=False)
         try:
             cfg.read_string(setup.read_text(encoding="utf-8-sig"), source=setup.name)
         except ConfigError as error:
-            raise ValueError(f"Invalid setup.cfg: {error}") from error
-        for line in cfg.get("options", "install_requires", fallback="").splitlines():
-            add(line, setup.name)
+            raise MetadataError(f"Invalid setup.cfg ({type(error).__name__})") from error
+        setup_name = cfg.get("metadata", "name", fallback=None)
+
+        def add_setup(value: str, origin: str) -> None:
+            if value.startswith("file:"):
+                for filename in value.removeprefix("file:").split(","):
+                    if path := safe_file(root, Path(filename.strip())):
+                        for _, line in requirement_lines(path):
+                            add(line, origin)
+                return
+            # Setuptools allows semicolon-separated lists only on a single line.
+            if "\n" in value or '"' in value or "'" in value:
+                add_list(value.splitlines(), origin)
+            else:
+                add_list(value.partition("#")[0].split(";"), origin)
+
+        add_setup(cfg.get("options", "install_requires", fallback=""), setup.name)
         if cfg.has_section("options.extras_require"):
             for extra, requirements in cfg.items("options.extras_require"):
-                add_list(requirements.splitlines(), f"extra:{extra}")
+                add_setup(requirements, f"extra:{extra}")
 
     pipfile = root / "Pipfile"
-    if pipfile.is_file() and not pipfile.is_symlink():
+    if pipfile.is_file(follow_symlinks=False):
         with pipfile.open("rb") as stream:
             config = tomllib.load(stream)
         for section in ("packages", "dev-packages"):
             for name in table(config, section):
                 add(name, f"Pipfile:{section}")
 
-    seen = set()
+    for requirement, origin in requirement_entries(root):
+        add(requirement, origin)
 
-    def read_requirements(path: Path) -> None:
-        if path.is_symlink() or not path.is_file():
-            return
-        path = path.resolve()
-        if path in seen or not path.is_relative_to(root):
-            return
-        seen.add(path)
-        for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
-            line = line.partition("#")[0].strip()
-            include = re.fullmatch(r"(?:-r\s*|--requirement[=\s]+)(.+)", line)
-            if include:
-                relative = Path(include[1].strip("'\""))
-                if not relative.anchor and ".." not in relative.parts:
-                    read_requirements(path.parent / relative)
-            else:
-                add(
-                    line.removesuffix("\\").strip(), f"{path.relative_to(root).as_posix()}:{number}"
-                )
-
-    for folder in (root, root / "requirements"):
-        if folder.is_symlink() or folder.is_junction():
-            continue
-        for path in sorted(folder.glob("requirements*" if folder == root else "*")):
-            if path.suffix in {".txt", ".in"}:
-                read_requirements(path)
-    for own_name in [project.get("name"), poetry.get("name")]:
+    for own_name in [project.get("name"), poetry.get("name"), setup_name]:
         if isinstance(own_name, str):
             sources.pop(normalize(own_name), None)
     for key in tool:
@@ -148,30 +221,40 @@ def find_sources(
     files = []
     local = set()
 
+    def remember_local(path: Path) -> None:
+        parts = path.relative_to(root).parts
+        local.add(parts[1] if parts[0] == "src" and len(parts) > 1 else parts[0])
+
     def excluded(path: Path) -> bool:
-        return (
-            path == site
-            or path.name.startswith(".")
-            or path.is_symlink()
-            or path.is_junction()
-            or any(fnmatchcase(path.relative_to(root).as_posix(), pat) for pat in exclude)
-        )
+        return any(fnmatchcase(path.relative_to(root).as_posix(), pat) for pat in exclude)
 
     def fail(error: OSError) -> None:
         raise error
 
-    for directory, dirs, names in os.walk(root, onerror=fail):
-        base = Path(directory)
+    for base, dirs, names in root.walk(on_error=fail):
         if "pyvenv.cfg" in names:
             dirs.clear()
             continue
-        dirs[:] = sorted(d for d in dirs if d not in SKIP and not excluded(base / d))
-        for name in sorted(names):
-            if not name.endswith(".py") or excluded(path := base / name):
+        keep = []
+        for name in sorted(dirs):
+            folder = base / name
+            if name in SKIP or name.startswith(".") or folder == site or linked(folder):
                 continue
-            files.append(path)
-            parts = path.relative_to(root).with_suffix("").parts
-            local.add(parts[1] if parts[0] == "src" and len(parts) > 1 else parts[0])
+            # Skipping local code must not turn its imports into PyPI lookups.
+            if excluded(folder):
+                remember_local(folder)
+            else:
+                keep.append(name)
+        dirs[:] = keep
+        for name in sorted(names):
+            if not name.endswith(".py") or name.startswith("."):
+                continue
+            path = base / name
+            if not path.is_file(follow_symlinks=False):
+                continue
+            remember_local(path.with_suffix(""))
             if name == "__init__.py" and base == root:
                 local.add(root.name)
+            if not excluded(path):
+                files.append(path)
     return files, local

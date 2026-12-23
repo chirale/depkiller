@@ -56,7 +56,12 @@ CALLS = {
 
 def is_network_call(api: str, node: ast.Call) -> bool:
     if api in {"ftplib.FTP", "ftplib.FTP_TLS", "smtplib.SMTP", "smtplib.SMTP_SSL"}:
-        return bool(node.args) or any(kw.arg == "host" for kw in node.keywords)
+        host = (
+            node.args[0]
+            if node.args
+            else next((kw.value for kw in node.keywords if kw.arg == "host"), None)
+        )
+        return host is not None and not (isinstance(host, ast.Constant) and not host.value)
     if api in {
         "urllib.request.urlopen",
         "urllib.request.urlretrieve",

@@ -2,21 +2,31 @@
 
 import json
 import os
+import re
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
 from http.client import HTTPException, HTTPSConnection
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
+from .project import NAME, linked, normalize
 from .ranking import Candidate, Signals
 
 PYPI = "pypi.org"
 STATS = "pypistats.org"
 MAX_BYTES = 16 * 1024 * 1024
+MAX_CACHE_BYTES = 8 * 1024  # Records include at most 180 escaped summary characters.
+
+
+def valid_target(host: str, name: str) -> bool:
+    return host in (PYPI, STATS) and bool(NAME.fullmatch(name)) and name == normalize(name)
 
 
 def request(host: str, name: str) -> dict:
+    if not valid_target(host, name):
+        raise ValueError("invalid lookup target")
     path = f"/pypi/{name}/json" if host == PYPI else f"/api/packages/{name}/recent"
     conn = HTTPSConnection(host, timeout=4)
     try:
@@ -57,8 +67,12 @@ def maintainer_count(roles: object) -> int | None:
 
 def project_data(payload: dict) -> dict:
     info = payload.get("info") or {}
-    summary = info.get("summary") or info.get("description")
-    text = " ".join(summary.split())[:180] if isinstance(summary, str) else ""
+    text = ""
+    for field in ("summary", "description"):
+        summary = info.get(field)
+        if isinstance(summary, str) and summary.strip():
+            text = " ".join(summary.split())[:180]
+            break
     dates = []
     for file in payload.get("urls") or []:
         if not isinstance(file, dict) or file.get("yanked"):
@@ -80,33 +94,66 @@ def project_data(payload: dict) -> dict:
     }
 
 
+def valid_count(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
 def download_data(payload: dict) -> dict:
     count = payload["data"]["last_month"]
-    if type(count) is not int or count < 0:
+    if not valid_count(count):
         raise ValueError("invalid download count")
     return {"downloads": count}
 
 
-def cached(path: Path) -> dict | None:
+def cached(path: Path, host: str) -> dict | None:
     try:
-        if 0 <= time.time() - path.stat().st_mtime < 86_400:
-            record = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(record, dict):
-                return record
-    except OSError, ValueError:
-        pass
-    return None
+        if not path.is_file(follow_symlinks=False):
+            return None
+        if not 0 <= time.time() - path.stat().st_mtime < 86_400:
+            return None
+        with path.open("rb") as stream:
+            data = stream.read(MAX_CACHE_BYTES + 1)
+        if len(data) > MAX_CACHE_BYTES:
+            return None
+        record = json.loads(data)
+        if host == STATS:
+            return record if valid_count(record["downloads"]) else None
+        # Refresh incomplete records, including those from before ownership data.
+        if not isinstance(record["summary"], str) or len(record["summary"]) > 180:
+            return None
+        if record["released"] is not None:
+            date.fromisoformat(record["released"])
+        count = record["maintainers"]
+        if count is not None and not valid_count(count):
+            return None
+        if type(record["organization_owned"]) is not bool:
+            return None
+        return record
+    except OSError, KeyError, TypeError, ValueError, RecursionError:
+        return None
 
 
-def lookup(host: str, names: list[str], cache: Path) -> dict[str, dict]:
+def save(path: Path, record: dict) -> None:
+    # A failed write must never truncate another process's record or a linked file.
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as folder:
+        temporary = Path(folder) / "record.json"
+        temporary.write_text(json.dumps(record), encoding="utf-8")
+        temporary.replace(path)
+
+
+def lookup(host: str, names: list[str], cache: Path | None) -> dict[str, dict]:
+    if cache and linked(cache):
+        cache = None
     records = {}
     stopped = False
     failure = ""
     for name in names:
-        path = cache / f"{host}-{name}.json"
-        record = cached(path)
-        # Refresh pre-ownership PyPI records once. Stats have not changed.
-        if record is not None and (host != PYPI or "maintainers" in record):
+        if not valid_target(host, name):
+            raise ValueError("invalid lookup target")
+        path = cache / f"{host}-{name}.json" if cache else None
+        record = cached(path, host) if path else None
+        if record is not None:
             records[name] = record
             continue
         if stopped:
@@ -123,26 +170,40 @@ def lookup(host: str, names: list[str], cache: Path) -> dict[str, dict]:
             AttributeError,
             RecursionError,
         ) as error:
-            failure = str(error) if isinstance(error, HTTPException) else type(error).__name__
+            failure = type(error).__name__
+            if isinstance(error, HTTPException) and re.fullmatch(r"HTTP [0-9]{3}", str(error)):
+                failure = str(error)
             # Avoid repeated timeouts or sending more requests after rate limiting.
             stopped = isinstance(error, OSError) or failure == "HTTP 429"
             continue
         records[name] = record
-        try:
-            cache.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps(record), encoding="utf-8")
-        except OSError:
-            pass
+        if path and not linked(path):
+            try:
+                save(path, record)
+            except OSError:
+                pass
     if failure:
         print(f"{host}: {len(names) - len(records)} unavailable ({failure})", file=sys.stderr)
     return records
 
 
+def cache_directory() -> Path | None:
+    # Relative paths could place cache files in the repository under review.
+    for key in ("XDG_CACHE_HOME", "LOCALAPPDATA"):
+        base = os.getenv(key)
+        if base and Path(base).is_absolute():
+            return Path(base) / "depkiller"
+    try:
+        home = Path.home()
+    except RuntimeError:
+        return None
+    return home / ".cache" / "depkiller" if home.is_absolute() else None
+
+
 def enrich(candidates: list[Candidate]) -> None:
     if not candidates:
         return
-    base = os.getenv("XDG_CACHE_HOME") or os.getenv("LOCALAPPDATA")
-    cache = (Path(base) if base else Path.home() / ".cache") / "depkiller"
+    cache = cache_directory()
     names = [c.usage.name for c in candidates]
     # One sequential queue per service. Both services can progress independently.
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -154,19 +215,12 @@ def enrich(candidates: list[Candidate]) -> None:
     for candidate in candidates:
         name = candidate.usage.name
         info = projects.get(name, {})
-        try:
-            age = (today - date.fromisoformat(info["released"])).days
-            if age < 0:
-                age = None
-        except KeyError, TypeError, ValueError:
-            age = None
-        downloads = counts.get(name, {}).get("downloads")
-        summary = info.get("summary")
-        maintainers = info.get("maintainers")
+        released = info.get("released")
+        age = (today - date.fromisoformat(released)).days if released else -1
         candidate.signals = Signals(
-            summary=summary if isinstance(summary, str) else "",
-            downloads=downloads if type(downloads) is int and downloads >= 0 else None,
-            age_days=age,
-            maintainers=maintainers if type(maintainers) is int and maintainers >= 0 else None,
-            organization_owned=info.get("organization_owned") is True,
+            summary=info.get("summary", ""),
+            downloads=counts.get(name, {}).get("downloads"),
+            age_days=age if age >= 0 else None,
+            maintainers=info.get("maintainers"),
+            organization_owned=info.get("organization_owned", False),
         )

@@ -25,10 +25,11 @@ API_ALTERNATIVES = {
 def code(value: str) -> str:
     # Keep untrusted metadata and filenames in a single non-executable Markdown span.
     value = " ".join(value.split()).replace("`", "'").replace("|", "/")
-    return "`" + "".join(c for c in value if c.isprintable()) + "`"
+    text = "".join(c for c in value if c.isprintable()).strip()
+    return f"`{text or '?'}`"
 
 
-def evidence(usage: Usage) -> str:
+def evidence(usage: Usage, incomplete: bool) -> str:
     parts = []
     if usage.origins:
         parts.append(code(usage.origins[0]))
@@ -37,13 +38,18 @@ def evidence(usage: Usage) -> str:
     if usage.tool:
         parts.append(code(usage.tool))
     if not usage.files:
-        parts.append("no import, check CLI/plugins")
+        parts.append("verify source coverage" if incomplete else "no import, check CLI/plugins")
         return " ".join(parts)
     if usage.tests_only:
         parts.append("tests only")
     parts.extend(sorted(usage.flags))
     if not usage.symbols:
-        parts.extend([code(usage.first_import), "check side effects/exports"])
+        check = (
+            "check feature requirements"
+            if "guarded" in usage.flags
+            else "check side effects/exports"
+        )
+        parts.extend([code(usage.first_import), check])
         return " ".join(parts)
     top = usage.symbols.most_common(3)
     parts.append(code(usage.sites[top[0][0]]))
@@ -59,10 +65,10 @@ def evidence(usage: Usage) -> str:
     return " ".join(parts)
 
 
-def network_cell(usage: Usage) -> str:
+def network_cell(usage: Usage, incomplete: bool) -> str:
     call = usage.network
     if not call.api:
-        return call.source
+        return "?" if incomplete else call.source
     label = f"{call.source} +{call.bonus}"
     # Avoid repeating the API and location already shown in the evidence column.
     if call.source == "repo" and usage.symbols:
@@ -88,14 +94,17 @@ def markdown(
     shown = rows[:top]
     source = "inferred" if inferred else "declared"
     mode = "PyPI + PyPI Stats" if popularity else "offline"
+    incomplete = skipped > 0 or not files
     lines = [
         "# depkiller",
         "",
-        f"{files} {'file' if files == 1 else 'files'} | {dependencies} {source} | "
-        f"{len(shown)}/{len(rows)} {'candidate' if len(rows) == 1 else 'candidates'} "
-        f"(local >= {threshold}) | {mode}",
+        (
+            f"{files} {'file' if files == 1 else 'files'} | {dependencies} {source} | "
+            f"{len(shown)}/{len(rows)} {'candidate' if len(rows) == 1 else 'candidates'} "
+            f"(local >= {threshold}) | {mode}"
+        ),
     ]
-    if skipped or not files:
+    if incomplete:
         lines += ["", f"**Incomplete scan** ({skipped} skipped, {files} parsed). Verify manually."]
     if shown and popularity:
         lines += ["", "## PyPI summaries (untrusted text)", ""]
@@ -116,7 +125,7 @@ def markdown(
     lines.append("|" + "---|" * len(columns))
     for index, row in enumerate(shown, 1):
         usage = row.usage
-        risk = "unknown" if skipped or not files else row.risk
+        risk = "unknown" if incomplete else row.risk
         cells = [
             index,
             usage.name,
@@ -125,7 +134,7 @@ def markdown(
             len(usage.files),
             usage.symbols.total(),
             len(usage.symbols),
-            network_cell(usage),
+            network_cell(usage, incomplete),
         ]
         if popularity:
             data = row.signals
@@ -137,6 +146,6 @@ def markdown(
             cells.extend(
                 [row.local, data.downloads, data.age_days, maintainers, f"{data.adjustment:+d}"]
             )
-        cells.append(evidence(usage))
+        cells.append(evidence(usage, incomplete))
         lines.append("|" + "|".join("?" if v is None else str(v) for v in cells) + "|")
     return "\n".join(lines)

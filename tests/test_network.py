@@ -59,6 +59,8 @@ class NetworkTests(unittest.TestCase):
             "import socket\nsocket.socket(socket.AF_UNIX).connect(path)",
             "from socket import AF_UNIX, socket\ns = socket(family=AF_UNIX)\ns.connect(path)",
             "from smtplib import SMTP\nSMTP()",
+            "from smtplib import SMTP\nSMTP('')",
+            "from ftplib import FTP\nFTP(host='')",
             "import localdb as db\ndb.connect()",
             "# requests.get(url)\ntext = 'socket.create_connection(addr)'",
         ]:
@@ -178,7 +180,7 @@ class InstalledTests(unittest.TestCase):
 
     def test_linked_source_directories_are_not_followed(self):
         self.package({"custom/api.py": "import requests\nrequests.post(url)"})
-        with patch("depkiller.installed.linked", side_effect=lambda path: path.name == "custom"):
+        with patch("depkiller.project.linked", side_effect=lambda path: path.name == "custom"):
             self.assertIn("|my-tool|100|low|0|0|0|?|", self.run_cli())
 
     def test_windows_layout_and_path_boundaries(self):

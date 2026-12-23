@@ -2,6 +2,7 @@
 
 import ast
 import sys
+import warnings
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -22,6 +23,7 @@ ALIASES = {
     "google.protobuf": "protobuf",
     "jwt": "pyjwt",
     "magic": "python-magic",
+    "markdown_it": "markdown-it-py",
     "multipart": "python-multipart",
     "PIL": "pillow",
     "psycopg2": "psycopg2-binary",
@@ -45,7 +47,7 @@ class Usage:
     tool: str = ""
     first_import: str = ""
     tests_only: bool = True
-    network: Network = Network()
+    network: Network = field(default_factory=Network)
 
     def imported(self, path: str, line: int, test: bool) -> None:
         self.files.add(path)
@@ -68,6 +70,7 @@ class Inventory:
     ):
         self.infer = not declared
         self.local = local
+        self.mappings = mappings
         self.ignored = ignored
         self.usage = {
             name: Usage(name, dep.origins, tool=dep.tool)
@@ -88,11 +91,12 @@ class Inventory:
 
     def resolve(self, module: str) -> Usage | None:
         top = module.partition(".")[0]
-        if top in self.local:
-            return None
         prefix = module
         while prefix and prefix not in self.aliases:
             prefix = prefix.rpartition(".")[0]
+        # A local namespace can also contain third-party subpackages.
+        if top in self.local and prefix not in self.mappings:
+            return None
         name = self.aliases.get(prefix, normalize(top))
         if name in self.ignored:
             return None
@@ -103,6 +107,31 @@ class Inventory:
         return self.usage.get(name)
 
 
+def is_test(path: Path) -> bool:
+    return (
+        bool({"tests", "test"} & set(path.parts))
+        or path.name.startswith("test_")
+        or path.name.endswith("_test.py")
+        or path.name in {"test.py", "tests.py", "conftest.py"}
+    )
+
+
+def attributes(node: ast.expr) -> tuple[ast.expr, str]:
+    attrs = []
+    while isinstance(node, ast.Attribute):
+        attrs.append(node.attr)
+        node = node.value
+    return node, "".join(f".{attr}" for attr in reversed(attrs))
+
+
+def catches_import_error(node: ast.expr | None) -> bool:
+    if isinstance(node, ast.Tuple):
+        return any(catches_import_error(item) for item in node.elts)
+    if isinstance(node, ast.Name):
+        return node.id in {"ImportError", "ModuleNotFoundError"}
+    return False
+
+
 class References(ast.NodeVisitor):
     """Track imports in the repository or inspect one installed source in isolation."""
 
@@ -110,22 +139,27 @@ class References(ast.NodeVisitor):
         self.inventory = inventory
         self.network = Network()
         self.path = path.as_posix()
-        self.test = (
-            bool({"tests", "test"} & set(path.parts))
-            or path.name.startswith("test_")
-            or path.name.endswith("_test.py")
-            or path.name == "conftest.py"
-        )
+        self.test = is_test(path)
+        self.guarded = False
         self.names: dict[str, tuple[str, Usage | None]] = {}
 
-    def bind(self, module: str, local: str, target: str, line: int) -> None:
+    def imported(self, module: str, line: int) -> Usage | None:
         dep = self.inventory.resolve(module) if self.inventory else None
         if dep:
             dep.imported(self.path, line, self.test)
-        if self.inventory is None or dep or target in {"importlib", "importlib.import_module"}:
-            self.names[local] = (target, dep)
-        else:
-            self.names.pop(local, None)
+            if self.guarded:
+                dep.flags.add("guarded")
+        return dep
+
+    def bind(self, module: str, local: str, target: str, line: int) -> None:
+        dep = self.imported(module, line)
+        if module != target:
+            # "import a.b" binds a. Keep a.b and a.c separate for namespaces
+            # shared by multiple distributions, including ignored siblings.
+            self.names[module] = (module, dep)
+            if self.names.get(local, ("", None))[0] == target:
+                return
+        self.names[local] = (target, dep)
 
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
@@ -142,18 +176,25 @@ class References(ast.NodeVisitor):
                 continue
             target = f"{node.module}.{alias.name}"
             if alias.name == "*":
-                if self.inventory and (dep := self.inventory.resolve(node.module)):
-                    dep.imported(self.path, alias.lineno, self.test)
+                if dep := self.imported(node.module, alias.lineno):
                     dep.flags.add("wildcard")
             else:
                 self.bind(target, local, target, alias.lineno)
 
+    def binding(self, name: str, suffix: str) -> tuple[str, Usage | None]:
+        target, dep = self.names.get(name, ("", None))
+        if self.inventory and target == name and suffix:
+            prefix = name + suffix
+            while prefix and prefix not in self.names:
+                prefix = prefix.rpartition(".")[0]
+            dep = self.names[prefix][1]
+        return target, dep
+
     def load(self, name: str, line: int, suffix: str = "") -> None:
-        if name in self.names:
-            target, dep = self.names[name]
-            # A local client variable is tracked only for network matching.
-            if dep and not target.endswith("()"):
-                dep.reference(target + suffix, self.path, line)
+        target, dep = self.binding(name, suffix)
+        # A local client variable is tracked only for network matching.
+        if dep and not target.endswith("()"):
+            dep.reference(target + suffix, self.path, line)
 
     def visit_Name(self, node: ast.Name) -> None:
         if isinstance(node.ctx, ast.Load):
@@ -163,31 +204,24 @@ class References(ast.NodeVisitor):
 
     def visit_Attribute(self, node: ast.Attribute) -> None:
         # Count a.b.c once. For a.b().c, keep walking to find the call to a.b.
-        attrs = []
-        base = node
-        while isinstance(base, ast.Attribute):
-            attrs.append(base.attr)
-            base = base.value
+        base, suffix = attributes(node)
         if isinstance(base, ast.Name):
-            self.load(base.id, base.lineno, "." + ".".join(reversed(attrs)))
+            self.load(base.id, base.lineno, suffix)
         else:
             self.visit(base)
 
     def qualified(self, node: ast.expr) -> tuple[str, Usage | None]:
         """Resolve a callee through imports and simple client construction."""
-        attrs = []
-        while isinstance(node, ast.Attribute):
-            attrs.append(node.attr)
-            node = node.value
+        node, suffix = attributes(node)
         if isinstance(node, ast.Name):
-            target, dep = self.names.get(node.id, ("", None))
+            target, dep = self.binding(node.id, suffix)
         elif isinstance(node, ast.Call):
             target, dep = self.client(node)
         else:
             return "", None
         if not target:
             return "", None
-        return ".".join([target, *reversed(attrs)]), dep
+        return target + suffix, dep
 
     def client(self, value: ast.expr) -> tuple[str, Usage | None]:
         if isinstance(value, ast.Call):
@@ -213,24 +247,34 @@ class References(ast.NodeVisitor):
             elif self.inventory is None and not self.network.api:
                 self.network = Network("pkg", function, site)
 
-        if (
-            self.inventory
-            and node.args
-            and isinstance(arg := node.args[0], ast.Constant)
-            and isinstance(arg.value, str)
-            and (
-                function == "importlib.import_module"
-                or (isinstance(node.func, ast.Name) and node.func.id == "__import__")
-            )
-            and not arg.value.startswith(".")
-            and (dep := self.inventory.resolve(arg.value))
+        if self.inventory and (
+            function == "importlib.import_module"
+            or (isinstance(node.func, ast.Name) and node.func.id == "__import__")
         ):
-            dep.imported(self.path, node.lineno, self.test)
-            dep.reference(arg.value, self.path, node.lineno)
-            dep.flags.add("dynamic")
+            arg = (
+                node.args[0]
+                if node.args
+                else next((kw.value for kw in node.keywords if kw.arg == "name"), None)
+            )
+            if (
+                isinstance(arg, ast.Constant)
+                and isinstance(arg.value, str)
+                and not arg.value.startswith(".")
+                and (dep := self.imported(arg.value, node.lineno))
+            ):
+                dep.reference(arg.value, self.path, node.lineno)
+                dep.flags.add("dynamic")
         self.generic_visit(node)
 
     def assign(self, target: ast.expr, value: ast.expr) -> None:
+        if (
+            isinstance(target, ast.Name)
+            and target.id == "__all__"
+            and isinstance(value, (ast.List, ast.Tuple))
+        ):
+            for item in value.elts:
+                if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                    self.load(item.value, item.lineno)
         binding = self.client(value)
         self.visit(target)
         if isinstance(target, ast.Name) and binding[0]:
@@ -239,14 +283,6 @@ class References(ast.NodeVisitor):
     def visit_Assign(self, node: ast.Assign) -> None:
         self.visit(node.value)
         for target in node.targets:
-            if (
-                isinstance(target, ast.Name)
-                and target.id == "__all__"
-                and isinstance(node.value, (ast.List, ast.Tuple))
-            ):
-                for item in node.value.elts:
-                    if isinstance(item, ast.Constant) and isinstance(item.value, str):
-                        self.load(item.value, item.lineno)
             self.assign(target, node.value)
 
     def visit_withitem(self, node: ast.withitem) -> None:
@@ -260,6 +296,67 @@ class References(ast.NodeVisitor):
             self.visit(node.value)
             self.assign(node.target, node.value)
 
+    def visit_Try(self, node: ast.Try | ast.TryStar) -> None:
+        handlers = {h for h in node.handlers if catches_import_error(h.type)}
+        if not handlers:
+            self.generic_visit(node)
+            return
+        outer = self.guarded
+        before = self.names.copy()
+        self.guarded = True
+        for statement in node.body:
+            self.visit(statement)
+        self.guarded = outer
+        for statement in node.orelse:
+            self.visit(statement)
+        success = self.names
+        for handler in node.handlers:
+            self.guarded = outer or handler in handlers
+            self.names = before.copy()
+            self.visit(handler)
+            # Keep successful imports across a fallback like "pkg = None".
+            # Prefer a third-party fallback if the first choice is stdlib.
+            for name, binding in self.names.items():
+                if before.get(name) is not binding and (
+                    name not in success or not success[name][1]
+                ):
+                    success[name] = binding
+        self.guarded = outer
+        self.names = success
+        for statement in node.finalbody:
+            self.visit(statement)
+
+    visit_TryStar = visit_Try
+
+    def visit_For(self, node: ast.For | ast.AsyncFor) -> None:
+        self.visit(node.iter)
+        self.visit(node.target)
+        for statement in node.body + node.orelse:
+            self.visit(statement)
+
+    visit_AsyncFor = visit_For
+
+    def visit_ListComp(
+        self, node: ast.ListComp | ast.SetComp | ast.DictComp | ast.GeneratorExp
+    ) -> None:
+        # The AST stores the expression first, but iteration and binding
+        # happen before it. The loop targets do not escape the comprehension.
+        outer = self.names
+        self.names = outer.copy()
+        for generator in node.generators:
+            self.visit(generator.iter)
+            self.visit(generator.target)
+            for condition in generator.ifs:
+                self.visit(condition)
+        if isinstance(node, ast.DictComp):
+            self.visit(node.key)
+            self.visit(node.value)
+        else:
+            self.visit(node.elt)
+        self.names = outer
+
+    visit_SetComp = visit_DictComp = visit_GeneratorExp = visit_ListComp
+
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
         if not isinstance(node, ast.Lambda):
             for decorator in node.decorator_list:
@@ -268,9 +365,12 @@ class References(ast.NodeVisitor):
                 self.visit(param)
             if node.returns:
                 self.visit(node.returns)
-            self.names.pop(node.name, None)
         self.visit(node.args)
+        if not isinstance(node, ast.Lambda):
+            self.names.pop(node.name, None)
         outer = self.names
+        guarded = self.guarded
+        self.guarded = False
         self.names = outer.copy()
         args = node.args
         for arg in [*args.posonlyargs, *args.args, *args.kwonlyargs, args.vararg, args.kwarg]:
@@ -282,6 +382,7 @@ class References(ast.NodeVisitor):
             for statement in node.body:
                 self.visit(statement)
         self.names = outer
+        self.guarded = guarded
 
     visit_AsyncFunctionDef = visit_FunctionDef
     visit_Lambda = visit_FunctionDef
@@ -294,16 +395,26 @@ class References(ast.NodeVisitor):
         self.names.pop(node.name, None)
 
 
+def parse_source(source: bytes, path: Path) -> ast.Module:
+    # Syntax warnings can echo the contents of a source line to stderr.
+    with warnings.catch_warnings(action="ignore", category=SyntaxWarning):
+        return ast.parse(source, filename=str(path))
+
+
 def scan(root: Path, files: list[Path], inventory: Inventory) -> int:
     skipped = 0
     for path in files:
         relative = path.relative_to(root)
         try:
             source = path.read_bytes()
-            tree = ast.parse(source, filename=str(relative))
+            tree = parse_source(source, relative)
             if b"import" in source:
                 References(inventory, relative).visit(tree)
         except (OSError, SyntaxError, UnicodeError, ValueError, RecursionError) as error:
-            print(f"Skipped {relative.as_posix()}: {error}", file=sys.stderr)
+            # Parser messages can include source text and raw control characters.
+            site = repr(relative.as_posix())[1:-1]
+            if isinstance(error, SyntaxError) and error.lineno:
+                site += f":{error.lineno}"
+            print(f"Skipped {site}: {type(error).__name__}", file=sys.stderr)
             skipped += 1
     return skipped

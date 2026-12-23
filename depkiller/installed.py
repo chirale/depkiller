@@ -1,23 +1,17 @@
 """Check locally installed distributions without importing them or following .pth files."""
 
-import ast
 import csv
 import sysconfig
 from dataclasses import replace
 from pathlib import Path
 
-from .network import CALLS, CLIENTS, Network
-from .project import normalize
-from .scan import References, Usage
+from .network import Network
+from .project import linked, normalize, safe_file
+from .scan import References, Usage, is_test, parse_source
 
 MAX_FILES = 256
 MAX_BYTES = 4 * 1024 * 1024
-MODULES = {name.partition(".")[0].encode() for name in CALLS | CLIENTS.keys()}
-SKIP = {"tests", "test", "examples", "docs", "__pycache__"}
-
-
-def linked(path: Path) -> bool:
-    return path.is_symlink() or path.is_junction()
+SKIP = {"examples", "docs", "__pycache__"}
 
 
 def package_directory(root: Path) -> Path:
@@ -39,19 +33,6 @@ def package_directory(root: Path) -> Path:
     return Path(sysconfig.get_path("purelib"))
 
 
-def safe_file(site: Path, relative: Path) -> Path | None:
-    # RECORD paths can be absolute or point outside site-packages. Check each
-    # component before opening it, including directory symlinks and junctions.
-    if relative.anchor or ".." in relative.parts or ":" in str(relative):
-        return None
-    path = site
-    for part in relative.parts:
-        path /= part
-        if linked(path):
-            return None
-    return path if path.is_file() else None
-
-
 def inspect_record(site: Path, metadata: Path) -> Network:
     """Stop at the first positive match. An incomplete negative scan is unknown."""
     record = safe_file(site, Path(metadata.name) / "RECORD")
@@ -66,9 +47,8 @@ def inspect_record(site: Path, metadata: Path) -> Network:
             relative = Path(row[0].replace("\\", "/"))
             if (
                 SKIP.intersection(relative.parts)
-                or relative.name.startswith(("test_", "__editable__"))
-                or relative.name.endswith("_test.py")
-                or relative.name == "conftest.py"
+                or relative.name.startswith("__editable__")
+                or is_test(relative)
             ):
                 continue
             if relative.suffix in {".so", ".pyd", ".dll", ".dylib"}:
@@ -82,16 +62,14 @@ def inspect_record(site: Path, metadata: Path) -> Network:
             if not path:
                 partial = True
                 continue
-            size += path.stat().st_size
-            if size > MAX_BYTES:
-                return Network()
-            source = path.read_bytes()
-            if not any(module in source for module in MODULES):
-                continue
-            visitor = References(None, relative)
             try:
-                visitor.visit(ast.parse(source, filename=str(relative)))
-            except SyntaxError, ValueError, RecursionError:
+                size += path.stat().st_size
+                if size > MAX_BYTES:
+                    return Network()
+                source = path.read_bytes()
+                visitor = References(None, relative)
+                visitor.visit(parse_source(source, relative))
+            except OSError, SyntaxError, ValueError, RecursionError:
                 partial = True
                 continue
             if visitor.network.api:

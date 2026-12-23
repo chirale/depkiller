@@ -10,6 +10,13 @@ from .report import markdown
 from .scan import Inventory, scan
 
 
+def distribution(value: str) -> str:
+    # A malformed exclusion must not silently allow a private name online.
+    if not NAME.fullmatch(value):
+        raise argparse.ArgumentTypeError("expected a distribution name without extras or versions")
+    return normalize(value)
+
+
 def mapping(value: str) -> tuple[str, str]:
     dist, _, module = value.partition("=")
     if not NAME.fullmatch(dist) or not all(p.isidentifier() for p in module.split(".")):
@@ -28,7 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
         "path",
         nargs="?",
         type=Path,
-        default=Path.cwd(),
+        default=Path("."),
         help="project directory (default: current directory)",
     )
     parser.add_argument(
@@ -57,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--only",
         action="append",
+        type=distribution,
         default=[],
         metavar="DIST",
         help="restrict ranking and lookups to these distributions (repeatable)",
@@ -64,6 +72,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ignore",
         action="append",
+        type=distribution,
         default=[],
         metavar="DIST",
         help="skip a distribution, including lookups (repeatable)",
@@ -102,13 +111,15 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"not a site-packages directory: {site}")
         declared = declarations(root)
         paths, local = find_sources(root, args.exclude, site)
+    except RecursionError:
+        parser.error("project metadata is nested too deeply")
     except (OSError, ValueError) as error:
-        parser.error(str(error))
-    inventory = Inventory(declared, local, dict(args.map), {normalize(n) for n in args.ignore})
+        parser.error("".join(c if c.isprintable() else " " for c in str(error)))
+    inventory = Inventory(declared, local, dict(args.map), set(args.ignore))
     skipped = scan(root, paths, inventory)
     files = len(paths) - skipped
     candidates = []
-    only = {normalize(n) for n in args.only}
+    only = set(args.only)
     for usage in inventory.usage.values():
         if only and usage.name not in only:
             continue
@@ -125,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
             rank(candidates),
             files=files,
             skipped=skipped,
-            dependencies=len(inventory.usage),
+            dependencies=len(declared) if declared else len(inventory.usage),
             inferred=inventory.infer,
             threshold=args.threshold,
             popularity=args.popularity,
