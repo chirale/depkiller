@@ -158,4 +158,12 @@ Run once per project root in a monorepo. Lockfiles, executable `setup.py`, compu
 
 Run the suite offline from the checkout with `python -m unittest discover -v`.
 
-[CC0 1.0 Universal](LICENSE)
+## AI use disclosure
+
+Under human direction, OpenAI Codex helped design the scoring rules and generated code, tests and documentation. At runtime, depkiller uses static analysis and fixed rules. It calls no AI models, even with `--popularity`.
+
+## License
+
+We dedicate depkiller to the public domain under [CC0 1.0 Universal](LICENSE) to the fullest extent permitted by law. Anyone may use, copy, modify and redistribute it for any purpose, including commercial use. CC0 requires no attribution.
+
+[No warranty and limitation of liability](NOTICE.md)
