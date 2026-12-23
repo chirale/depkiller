@@ -160,21 +160,23 @@ class ProjectTests(unittest.TestCase):
 
     @patch("depkiller.popularity.enrich")
     def test_excluded_local_modules_do_not_become_online_candidates(self, enrich):
-        self.write("app.py", "import internal, private_lib, tools, public_pkg")
+        self.write("app.py", "import internal, private_lib, helpers, tools, public_pkg")
         self.write("internal.py", "import hidden")
         self.write("src/private_lib/__init__.py", "import hidden")
+        self.write("src/helpers.py", "import hidden")
         self.write("tools/tasks.py", "import hidden")
-        out, _ = self.run_cli(
-            "--popularity",
-            "--exclude",
-            "internal.py",
-            "--exclude",
-            "src/private_lib",
-            "--exclude",
-            "tools/*",
-        )
-        self.assertIn("1 file | 1 inferred", out)
-        self.assertEqual([c.usage.name for c in enrich.call_args.args[0]], ["public-pkg"])
+        for pattern in ("src/*", "src"):
+            out, _ = self.run_cli(
+                "--popularity",
+                "--exclude",
+                "internal.py",
+                "--exclude",
+                pattern,
+                "--exclude",
+                "tools/*",
+            )
+            self.assertIn("1 file | 1 inferred", out)
+            self.assertEqual([c.usage.name for c in enrich.call_args.args[0]], ["public-pkg"])
 
     @patch("depkiller.popularity.enrich")
     def test_invalid_filters_fail_before_online_lookups(self, enrich):
@@ -308,6 +310,44 @@ class ProjectTests(unittest.TestCase):
         out, _ = self.run_cli(*args, "--top", "1", "--threshold", "0")
         self.assertIn("1/3 candidates", out)
         self.assertNotIn("tomli", out)
+
+    def test_plan_groups_checks_and_keeps_ranking_and_sources_unchanged(self):
+        self.write("requirements.txt", "unused\nother\nrequests\ntomli")
+        self.write("app.py", "import requests, tomli\nrequests.get(url)\ntomli.loads(text)")
+        before = {p: p.read_bytes() for p in self.root.iterdir()}
+        default, _ = self.run_cli()
+        out, _ = self.run_cli("--plan")
+        self.assertNotIn("## Review plan", default)
+        self.assertIn("**other**, **unused**", out)
+        self.assertEqual(out.count("Check entry points"), 1)
+        self.assertIn("timeouts", out)
+        self.assertIn("Python 3.11+", out)
+        self.assertIn("cost more to maintain", out)
+        self.assertEqual(
+            default.partition("## Removal ranking")[2], out.partition("## Removal ranking")[2]
+        )
+        limited, _ = self.run_cli("--plan", "--top", "1")
+        self.assertIn("**other**", limited)
+        self.assertNotIn("**unused**", limited)
+        self.assertNotIn("timeouts", limited)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.root.iterdir()})
+
+    def test_plan_handles_inference_guards_and_incomplete_scans(self):
+        self.write("app.py", "try:\n import tomli\nexcept ImportError:\n pass\ntomli.loads(data)")
+        out, _ = self.run_cli("--plan")
+        self.assertIn("direct dependency", out)
+        self.assertIn("including the fallback", out)
+        self.write("bad.py", "if True")
+        out, _ = self.run_cli("--plan")
+        self.assertIn("coverage gaps", out)
+        self.assertNotIn("compare `tomllib`", out)
+        self.assertNotIn("including the fallback", out)
+
+    def test_plan_does_not_assume_mapped_requests_is_the_requests_distribution(self):
+        self.write("app.py", "import requests\nrequests.get(url)")
+        out, _ = self.run_cli("--map", "custom=requests", "--plan")
+        self.assertNotIn("urllib.request", out)
+        self.assertIn("network path", out)
 
     def test_encoding_cookie_and_partial_results(self):
         self.write("requirements.txt", "rare\n")

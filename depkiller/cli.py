@@ -28,8 +28,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m depkiller",
         allow_abbrev=False,
-        description="Rank underused dependencies and flag potential network calls. "
-        "Offline by default. Writes Markdown and never runs or edits the scanned project.",
+        description="Rank direct Python dependencies for review and flag potential network calls. "
+        "Offline by default. Never runs, rewrites or removes code. "
+        "Does not resolve transitive dependencies.",
     )
     parser.add_argument(
         "path",
@@ -60,6 +61,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--top", type=int, metavar="N", help="show only the first N results after ranking"
+    )
+    parser.add_argument(
+        "--plan",
+        action="store_true",
+        help="add verification steps for the displayed candidates before changing dependencies",
     )
     parser.add_argument(
         "--only",
@@ -141,6 +147,7 @@ def main(argv: list[str] | None = None) -> int:
             threshold=args.threshold,
             popularity=args.popularity,
             top=args.top,
+            plan=args.plan,
         )
     )
     return 0

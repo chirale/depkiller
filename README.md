@@ -1,8 +1,21 @@
 # depkiller
 
-Find Python dependencies worth reviewing for removal. A static scan turns a repository into a short Markdown ranking with the APIs used, potential network calls, source locations and, where useful, a standard-library alternative to compare. The goal is to help a person or a small language model decide **what to inspect first** without reading the whole codebase.
+**Which Python dependency should I review first, and what might break if I change it?** depkiller reads project metadata and Python source to produce a short Markdown ranking. Each row points a reviewer or coding agent to evidence in the project. A dependency can rank first and still be worth keeping.
 
 Python **3.14+**, standard library only at runtime. No model calls, telemetry, package installation, project execution or code changes during a scan. **Offline by default.**
+
+## What the tool decides
+
+| Question | What depkiller can tell you |
+|---|---|
+| Does the project use a direct dependency? | It counts files, references and API paths and points to a source location. A missing import is a reason to check plugins, command-line tools and configuration. |
+| Could the standard library cover the observed use? | It suggests comparisons for selected libraries and APIs. `--plan` lists behavior to verify before replacing them. |
+| Can an agent safely remove or rewrite it? | That requires inspecting the call sites and testing the change. depkiller never applies a patch or certifies equivalent behavior. |
+| Will the installation get smaller? | Check the resolved dependency graph before and after a proposed change. Another package may still require the same library. depkiller does not resolve lockfiles or count transitive savings. |
+
+**Keep the dependency when it costs less to maintain.** One HTTP call may rely on redirects, authentication and error handling. Owning that behavior can cost more than keeping a maintained HTTP client. A parser already available on every supported Python version is a different trade-off.
+
+Try the [worked example with a tested report](docs/example.md) or inspect the [measurements on HTTPX and Rich](docs/evaluation.md). The [scanner](depkiller/scan.py), [scoring rules](depkiller/ranking.py) and [report generator](depkiller/report.py) are all in this repository.
 
 ## Quick start
 
@@ -10,6 +23,7 @@ From this checkout, scan another repository directly.
 
 ```sh
 python -m depkiller ../my-project --top 5
+python -m depkiller ../my-project --only tomli --threshold 0 --plan
 ```
 
 For other checkouts, install depkiller in a trusted Python 3.14+ virtual environment and pass the project path explicitly.
@@ -27,6 +41,7 @@ The optional path defaults to the current directory. Run `python -m depkiller --
 | Option | Effect |
 |---|---|
 | `--top N` | Limit the report to N rows **after** ranking. |
+| `--plan` | Add checks for the displayed candidates. Identical checks are grouped. Scores, lookups and project files stay unchanged. |
 | `--threshold N` | Minimum local underuse from 0 to 100. Default 50. Use 0 to inspect every dependency. |
 | `--only DIST` | Restrict candidates and online lookups to these distributions. |
 | `--ignore DIST` | Exclude a distribution from analysis and lookups. Takes precedence over `--only`. |
@@ -35,7 +50,7 @@ The optional path defaults to the current directory. Run `python -m depkiller --
 | `--site-packages DIR` | Check installed sources in a specific local environment for network calls, e.g. `--site-packages .venv/Lib/site-packages` on Windows. |
 | `--popularity` | Fetch PyPI summaries, release dates, maintainer counts and PyPI Stats downloads. Apply the matrix and maintainer bonus below. |
 
-Repeat `--only`, `--ignore`, `--map` and `--exclude` as needed. Use one distribution name per filter, without extras or version constraints. Invalid filters stop the scan before any requests.
+Repeat `--only`, `--ignore`, `--map` and `--exclude` as needed. Use one distribution name per filter, without extras or version constraints. Invalid filters stop the scan before any requests. The declared count includes ignored distributions.
 
 ## Reading the report
 
@@ -110,7 +125,7 @@ The check stops at the first match and examines up to 256 Python files or 4 MiB 
 
 ## Optional popularity and removal risk
 
-Only `--popularity` enables networking. It sends **normalized candidate names** to two fixed HTTPS endpoints. Source code, file paths and dependency specifications stay local. Names can reveal private projects. Use `--only` to allow selected names or `--ignore` to exclude private names. The local threshold applies before requests. **`--top` limits output only** so an online bonus can change the order.
+Only `--popularity` enables networking. It sends **normalized candidate names** to two fixed HTTPS endpoints. Source code, file paths and dependency specifications stay local. Names can reveal private projects, especially when inferred from imports. For sensitive projects stay offline or use `--only` to allow known public names. `--exclude` controls source coverage. Use `--ignore` to block a distribution. The local threshold applies before requests. **`--top` limits output only** so an online bonus can change the order.
 
 - The [PyPI JSON API](https://docs.pypi.org/api/json/) supplies the summary (up to 180 characters, falling back to the description) and the first non-yanked upload date for the current release. Age is measured in UTC days.
 - The [PyPI Stats recent endpoint](https://pypistats.org/api/) supplies `last_month` downloads. Downloads include automated installations. Release age is a maintenance proxy and a mature library may need few updates.

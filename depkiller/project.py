@@ -243,6 +243,14 @@ def find_sources(
             # Skipping local code must not turn its imports into PyPI lookups.
             if excluded(folder):
                 remember_local(folder)
+                if folder == root / "src":
+                    # The import roots live one level below src. Inspect names
+                    # only, without opening files or descending into packages.
+                    for child in folder.glob("*"):
+                        if child.is_dir(follow_symlinks=False):
+                            local.add(child.name)
+                        elif child.suffix == ".py":
+                            local.add(child.stem)
             else:
                 keep.append(name)
         dirs[:] = keep

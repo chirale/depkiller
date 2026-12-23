@@ -3,23 +3,78 @@
 from .ranking import Candidate
 from .scan import Usage
 
-# These are starting points for comparison, never claims of API compatibility.
+# Pair each comparison with behavior to verify before accepting a replacement.
+JSON = ("json", "Compare return types, numeric precision, custom encoders and invalid input.")
+HTTP = ("urllib.request", "Test timeouts, redirects, authentication, retries and HTTP errors.")
 ALTERNATIVES = {
-    "attrs": "dataclasses",
-    "click": "argparse",
-    "mock": "unittest.mock",
-    "orjson": "json",
-    "pytz": "zoneinfo",
-    "simplejson": "json",
-    "tomli": "tomllib",
-    "typing-extensions": "typing",
-    "ujson": "json",
+    "attrs": ("dataclasses", "Check validators, converters, defaults and equality."),
+    "click": ("argparse", "Compare subcommands, help text, environment defaults and exit codes."),
+    "mock": ("unittest.mock", "Run tests for patch targets, call assertions and async behavior."),
+    "orjson": JSON,
+    "pytz": ("zoneinfo", "Test ambiguous local times, DST transitions and time zone data."),
+    "simplejson": JSON,
+    "tomli": ("tomllib", "Confirm all targets run Python 3.11+. Test TOML syntax and errors."),
+    "typing-extensions": ("typing", "Check each symbol on the oldest supported Python version."),
+    "ujson": JSON,
 }
 API_ALTERNATIVES = {
-    "dateutil.parser.isoparse": "datetime.fromisoformat",
-    "requests.get": "urllib.request",
-    "requests.post": "urllib.request",
+    ("python-dateutil", "dateutil.parser.isoparse"): (
+        "datetime.fromisoformat",
+        "Compare accepted timestamps, offsets and invalid inputs across Python versions.",
+    ),
+    ("requests", "requests.get"): HTTP,
+    ("requests", "requests.post"): HTTP,
 }
+
+
+def comparison(usage: Usage) -> tuple[str, str] | None:
+    if not usage.symbols:
+        return None
+    if len(usage.symbols) == 1:
+        key = (usage.name, next(iter(usage.symbols)))
+        if key in API_ALTERNATIVES:
+            return API_ALTERNATIVES[key]
+    return ALTERNATIVES.get(usage.name)
+
+
+def review_check(usage: Usage) -> str:
+    """Choose one specific next check per row, prioritizing missing evidence."""
+    if usage.tool:
+        return "Find which CI or developer commands read this tool configuration."
+    if not usage.files:
+        return "Check entry points, plugins, scripts and CI before assuming it is unused."
+    if "guarded" in usage.flags:
+        return "Test the optional feature with and without this package, including the fallback."
+    if "dynamic" in usage.flags or "wildcard" in usage.flags:
+        return "Trace dynamically loaded names and exports to their consumers."
+    if usage.tests_only:
+        return "Check test collection and fixtures before changing test dependencies."
+    if not usage.symbols:
+        return "Check import-time registration, side effects and re-exports."
+    if alternative := comparison(usage):
+        return alternative[1]
+    if usage.network.api:
+        return "Trace the network path and test failures and timeouts with a local stub."
+    return "Cover the observed APIs, including error cases, before changing their implementation."
+
+
+def review_plan(shown: list[Candidate], incomplete: bool, inferred: bool) -> list[str]:
+    lines = ["", "## Review plan", ""]
+    if incomplete:
+        return [*lines, "Resolve source coverage gaps and rerun before proposing changes."]
+    if inferred:
+        lines += ["Confirm each import maps to a direct dependency first.", ""]
+    checks: dict[str, list[str]] = {}
+    for row in shown:
+        checks.setdefault(review_check(row.usage), []).append(f"**{row.usage.name}**")
+    for check, names in checks.items():
+        lines.append(f"- {', '.join(names)} — {check}")
+    lines += [
+        "",
+        "Keep the library if the replacement would cost more to maintain.",
+        "Compare test results and resolved dependencies before and after any change.",
+    ]
+    return lines
 
 
 def code(value: str) -> str:
@@ -57,11 +112,8 @@ def evidence(usage: Usage, incomplete: bool) -> str:
         parts.append(code(symbol) + (f"×{count}" if count > 1 else ""))
     if len(usage.symbols) > len(top):
         parts.append(f"+{len(usage.symbols) - len(top)} more")
-    alternative = ALTERNATIVES.get(usage.name)
-    if len(usage.symbols) == 1:
-        alternative = API_ALTERNATIVES.get(top[0][0], alternative)
-    if alternative:
-        parts.append(f"compare {code(alternative)}")
+    if not incomplete and (alternative := comparison(usage)):
+        parts.append(f"compare {code(alternative[0])}")
     return " ".join(parts)
 
 
@@ -90,6 +142,7 @@ def markdown(
     threshold: int,
     popularity: bool,
     top: int | None,
+    plan: bool = False,
 ) -> str:
     shown = rows[:top]
     source = "inferred" if inferred else "declared"
@@ -113,6 +166,8 @@ def markdown(
             lines.append(
                 f"- **{row.usage.name}** {code(summary[:180]) if summary else 'unavailable'}"
             )
+    if shown and plan:
+        lines.extend(review_plan(shown, incomplete, inferred))
     lines += ["", "## Removal ranking", ""]
     if not rows:
         lines.append("No candidates." if dependencies else "No third-party dependencies found.")
