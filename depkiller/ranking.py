@@ -44,11 +44,11 @@ class Candidate:
 
     @property
     def score(self) -> int:
-        return max(0, self.local + self.signals.adjustment)
+        return max(0, self.local + self.usage.network.bonus + self.signals.adjustment)
 
     @property
     def risk(self) -> str:
-        # Concentrated publishing rights raise review priority only.
+        # Network access and concentrated publishing rights raise review priority only.
         removal_score = self.local + self.signals.matrix_adjustment
         if removal_score < 60 or self.usage.flags or self.usage.tool:
             return "high"

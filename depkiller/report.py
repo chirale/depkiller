@@ -59,6 +59,21 @@ def evidence(usage: Usage) -> str:
     return " ".join(parts)
 
 
+def network_cell(usage: Usage) -> str:
+    call = usage.network
+    if not call.api:
+        return call.source
+    label = f"{call.source} +{call.bonus}"
+    # Avoid repeating the API and location already shown in the evidence column.
+    if call.source == "repo" and usage.symbols:
+        symbol = usage.symbols.most_common(1)[0][0]
+        if symbol == call.api and usage.sites[symbol] == call.site:
+            return label
+    if call.version:
+        label += f" {code('v' + call.version)}"
+    return f"{label} {code(call.api)} {code(call.site)}"
+
+
 def markdown(
     rows: list[Candidate],
     *,
@@ -93,7 +108,7 @@ def markdown(
     if not rows:
         lines.append("No candidates." if dependencies else "No third-party dependencies found.")
         return "\n".join(lines)
-    columns = ["#", "Dependency", "Score", "Risk", "Files", "Refs", "APIs"]
+    columns = ["#", "Dependency", "Score", "Risk", "Files", "Refs", "APIs", "Network"]
     if popularity:
         columns.extend(["Local", "DL/mo", "Age (d)", "Maintainers", "Delta"])
     columns.append("Evidence / next check")
@@ -110,6 +125,7 @@ def markdown(
             len(usage.files),
             usage.symbols.total(),
             len(usage.symbols),
+            network_cell(usage),
         ]
         if popularity:
             data = row.signals

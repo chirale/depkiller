@@ -141,14 +141,17 @@ def declarations(root: Path) -> dict[str, Declaration]:
     return dict(sources)
 
 
-def find_sources(root: Path, exclude: list[str]) -> tuple[list[Path], set[str]]:
+def find_sources(
+    root: Path, exclude: list[str], site: Path | None = None
+) -> tuple[list[Path], set[str]]:
     """Recognize local modules in both flat and src layouts."""
     files = []
     local = set()
 
     def excluded(path: Path) -> bool:
         return (
-            path.name.startswith(".")
+            path == site
+            or path.name.startswith(".")
             or path.is_symlink()
             or path.is_junction()
             or any(fnmatchcase(path.relative_to(root).as_posix(), pat) for pat in exclude)

@@ -6,6 +6,7 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .network import CLIENTS, Network, is_network_call
 from .project import NAME, Declaration, normalize
 
 # Import aliases are independent of what's installed in the current interpreter.
@@ -44,6 +45,7 @@ class Usage:
     tool: str = ""
     first_import: str = ""
     tests_only: bool = True
+    network: Network = Network()
 
     def imported(self, path: str, line: int, test: bool) -> None:
         self.files.add(path)
@@ -102,8 +104,11 @@ class Inventory:
 
 
 class References(ast.NodeVisitor):
-    def __init__(self, inventory: Inventory, path: Path):
+    """Track imports in the repository or inspect one installed source in isolation."""
+
+    def __init__(self, inventory: Inventory | None, path: Path):
         self.inventory = inventory
+        self.network = Network()
         self.path = path.as_posix()
         self.test = (
             bool({"tests", "test"} & set(path.parts))
@@ -114,10 +119,10 @@ class References(ast.NodeVisitor):
         self.names: dict[str, tuple[str, Usage | None]] = {}
 
     def bind(self, module: str, local: str, target: str, line: int) -> None:
-        dep = self.inventory.resolve(module)
+        dep = self.inventory.resolve(module) if self.inventory else None
         if dep:
             dep.imported(self.path, line, self.test)
-        if dep or target in {"importlib", "importlib.import_module"}:
+        if self.inventory is None or dep or target in {"importlib", "importlib.import_module"}:
             self.names[local] = (target, dep)
         else:
             self.names.pop(local, None)
@@ -137,7 +142,7 @@ class References(ast.NodeVisitor):
                 continue
             target = f"{node.module}.{alias.name}"
             if alias.name == "*":
-                if dep := self.inventory.resolve(node.module):
+                if self.inventory and (dep := self.inventory.resolve(node.module)):
                     dep.imported(self.path, alias.lineno, self.test)
                     dep.flags.add("wildcard")
             else:
@@ -146,7 +151,8 @@ class References(ast.NodeVisitor):
     def load(self, name: str, line: int, suffix: str = "") -> None:
         if name in self.names:
             target, dep = self.names[name]
-            if dep:
+            # A local client variable is tracked only for network matching.
+            if dep and not target.endswith("()"):
                 dep.reference(target + suffix, self.path, line)
 
     def visit_Name(self, node: ast.Name) -> None:
@@ -167,28 +173,68 @@ class References(ast.NodeVisitor):
         else:
             self.visit(base)
 
+    def qualified(self, node: ast.expr) -> tuple[str, Usage | None]:
+        """Resolve a callee through imports and simple client construction."""
+        attrs = []
+        while isinstance(node, ast.Attribute):
+            attrs.append(node.attr)
+            node = node.value
+        if isinstance(node, ast.Name):
+            target, dep = self.names.get(node.id, ("", None))
+        elif isinstance(node, ast.Call):
+            target, dep = self.client(node)
+        else:
+            return "", None
+        if not target:
+            return "", None
+        return ".".join([target, *reversed(attrs)]), dep
+
+    def client(self, value: ast.expr) -> tuple[str, Usage | None]:
+        if isinstance(value, ast.Call):
+            target, dep = self.qualified(value.func)
+            if target == "socket.socket":
+                family = (
+                    value.args[0]
+                    if value.args
+                    else next((kw.value for kw in value.keywords if kw.arg == "family"), None)
+                )
+                if family and self.qualified(family)[0] == "socket.AF_UNIX":
+                    return "", None
+            if target in CLIENTS:
+                return target + "()", dep
+        return "", None
+
     def visit_Call(self, node: ast.Call) -> None:
+        function, dep = self.qualified(node.func)
+        if function and is_network_call(function, node):
+            site = f"{self.path}:{node.lineno}"
+            if dep and not dep.network.api:
+                dep.network = Network("repo", function, site)
+            elif self.inventory is None and not self.network.api:
+                self.network = Network("pkg", function, site)
+
         if (
-            node.args
+            self.inventory
+            and node.args
             and isinstance(arg := node.args[0], ast.Constant)
             and isinstance(arg.value, str)
+            and (
+                function == "importlib.import_module"
+                or (isinstance(node.func, ast.Name) and node.func.id == "__import__")
+            )
+            and not arg.value.startswith(".")
+            and (dep := self.inventory.resolve(arg.value))
         ):
-            func = node.func
-            if isinstance(func, ast.Name):
-                function = self.names.get(func.id, (func.id, None))[0]
-            elif isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name):
-                function = self.names.get(func.value.id, ("", None))[0] + "." + func.attr
-            else:
-                function = ""
-            if (
-                function in {"__import__", "importlib.import_module"}
-                and not arg.value.startswith(".")
-                and (dep := self.inventory.resolve(arg.value))
-            ):
-                dep.imported(self.path, node.lineno, self.test)
-                dep.reference(arg.value, self.path, node.lineno)
-                dep.flags.add("dynamic")
+            dep.imported(self.path, node.lineno, self.test)
+            dep.reference(arg.value, self.path, node.lineno)
+            dep.flags.add("dynamic")
         self.generic_visit(node)
+
+    def assign(self, target: ast.expr, value: ast.expr) -> None:
+        binding = self.client(value)
+        self.visit(target)
+        if isinstance(target, ast.Name) and binding[0]:
+            self.names[target.id] = binding
 
     def visit_Assign(self, node: ast.Assign) -> None:
         self.visit(node.value)
@@ -201,7 +247,18 @@ class References(ast.NodeVisitor):
                 for item in node.value.elts:
                     if isinstance(item, ast.Constant) and isinstance(item.value, str):
                         self.load(item.value, item.lineno)
-            self.visit(target)
+            self.assign(target, node.value)
+
+    def visit_withitem(self, node: ast.withitem) -> None:
+        self.visit(node.context_expr)
+        if node.optional_vars:
+            self.assign(node.optional_vars, node.context_expr)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        self.visit(node.annotation)
+        if node.value:
+            self.visit(node.value)
+            self.assign(node.target, node.value)
 
     def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
         if not isinstance(node, ast.Lambda):

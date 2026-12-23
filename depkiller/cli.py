@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 
+from .installed import inspect_installed, package_directory
 from .project import NAME, declarations, find_sources, normalize
 from .ranking import Candidate, rank, underuse
 from .report import markdown
@@ -20,8 +21,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m depkiller",
         allow_abbrev=False,
-        description="Rank underused Python dependencies for review. Offline by default. "
-        "Writes Markdown and never runs or edits the scanned project.",
+        description="Rank underused dependencies and flag potential network calls. "
+        "Offline by default. Writes Markdown and never runs or edits the scanned project.",
     )
     parser.add_argument(
         "path",
@@ -29,6 +30,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=Path.cwd(),
         help="project directory (default: current directory)",
+    )
+    parser.add_argument(
+        "--site-packages",
+        type=Path,
+        metavar="DIR",
+        help="inspect installed Python sources in DIR for network calls "
+        "(default: project virtual environment, then this interpreter)",
     )
     parser.add_argument(
         "--popularity",
@@ -89,8 +97,11 @@ def main(argv: list[str] | None = None) -> int:
         root = args.path.resolve()
         if not root.is_dir():
             parser.error(f"not a directory: {root}")
+        site = args.site_packages.resolve() if args.site_packages else package_directory(root)
+        if args.site_packages and not site.is_dir():
+            parser.error(f"not a site-packages directory: {site}")
         declared = declarations(root)
-        paths, local = find_sources(root, args.exclude)
+        paths, local = find_sources(root, args.exclude, site)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     inventory = Inventory(declared, local, dict(args.map), {normalize(n) for n in args.ignore})
@@ -104,6 +115,7 @@ def main(argv: list[str] | None = None) -> int:
         score = underuse(usage, files)
         if score >= args.threshold:
             candidates.append(Candidate(usage, score))
+    inspect_installed(site, [candidate.usage for candidate in candidates])
     if args.popularity:
         from .popularity import enrich
 
