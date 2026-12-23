@@ -167,6 +167,7 @@ class ProjectTests(unittest.TestCase):
         out, _ = self.run_cli()
         self.assertIn("offline", out)
         self.assertNotIn("PyPI", out)
+        self.assertNotIn("Maintainers", out)
         with self.assertRaises(SystemExit):
             self.run_cli("--pop")
         dns.assert_not_called()
@@ -323,3 +324,41 @@ class ProjectTests(unittest.TestCase):
         self.assertNotIn("common", out)
         self.assertLess(out.index("rare text"), out.index("## Removal ranking"))
         self.assertIn("|1|rare|115|low|", out.splitlines()[-1])
+
+    def test_maintainer_column_and_aggregate_delta(self):
+        self.write("requirements.txt", "org\nmissing\nsolo\npair")
+        self.write("app.py", "pass")
+
+        def fake_request(host, name):
+            if host == "pypistats.org":
+                return {"data": {"last_month": 200}}
+            roles = [{"role": "Owner", "user": "first-user"}]
+            if name == "pair":
+                roles.append({"role": "Maintainer", "user": "second-user"})
+            return {
+                "urls": [{"upload_time": "2015-03-04"}],
+                "ownership": {
+                    "roles": roles if name != "missing" else None,
+                    "organization": "team" if name == "org" else None,
+                },
+            }
+
+        with (
+            patch.dict(os.environ, XDG_CACHE_HOME=str(self.root)),
+            patch("depkiller.popularity.request", side_effect=fake_request) as request,
+        ):
+            out, err = self.run_cli("--popularity")
+        self.assertEqual(request.call_count, 8)
+        self.assertEqual(err, "")
+        self.assertIn("|Maintainers|Delta|", out)
+        self.assertNotIn("first-user", out)
+        rows = out.splitlines()[-4:]
+        for row, name, score, summary in zip(
+            rows,
+            ["solo", "pair", "missing", "org"],
+            [120, 117, 115, 115],
+            ["1 (+5)|+20", "2 (+2)|+17", "?|+15", "1 (org)|+15"],
+            strict=True,
+        ):
+            self.assertIn(f"|{name}|{score}|", row)
+            self.assertIn(f"|{summary}|", row)

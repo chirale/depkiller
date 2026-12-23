@@ -56,3 +56,24 @@ class RankingTests(unittest.TestCase):
         a.local = 0
         self.assertEqual(a.score, 0)
         self.assertEqual(a.risk, "high")
+
+    def test_maintainer_bonus_is_independent_and_bounded(self):
+        for count, bonus in [(None, 0), (0, 0), (1, 5), (2, 2), (3, 0), (40, 0)]:
+            with self.subTest(count=count):
+                self.assertEqual(Signals(maintainers=count).adjustment, bonus)
+                stale = Signals(downloads=200, age_days=800, maintainers=count)
+                self.assertEqual(stale.adjustment, 15 + bonus)
+                recent = Signals(downloads=200_000, age_days=30, maintainers=count)
+                self.assertEqual(recent.adjustment, -10 + bonus)
+                team = Signals(maintainers=count, organization_owned=True)
+                self.assertEqual(team.adjustment, 0)
+
+    def test_maintainers_change_review_order_without_lowering_removal_risk(self):
+        solo = Candidate(Usage("solo", []), 56, Signals(maintainers=1))
+        shared = Candidate(Usage("shared", []), 60, Signals(maintainers=3))
+        self.assertEqual(rank([shared, solo]), [solo, shared])
+        self.assertEqual(solo.score, 61)
+        self.assertEqual(solo.risk, "high")
+        pair = Candidate(Usage("pair", []), 78, Signals(maintainers=2))
+        self.assertEqual(pair.score, 80)
+        self.assertEqual(pair.risk, "medium")

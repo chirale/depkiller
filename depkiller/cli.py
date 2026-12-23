@@ -34,7 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--popularity",
         action="store_true",
         help="send candidate names to PyPI and PyPI Stats for summaries, "
-        "release age and monthly downloads (24h cache)",
+        "release age, maintainer counts and monthly downloads (24h cache)",
     )
     parser.add_argument(
         "--threshold",

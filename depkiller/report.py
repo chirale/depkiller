@@ -95,7 +95,7 @@ def markdown(
         return "\n".join(lines)
     columns = ["#", "Dependency", "Score", "Risk", "Files", "Refs", "APIs"]
     if popularity:
-        columns.extend(["Local", "DL/mo", "Age (d)", "Delta"])
+        columns.extend(["Local", "DL/mo", "Age (d)", "Maintainers", "Delta"])
     columns.append("Evidence / next check")
     lines.append("|" + "|".join(columns) + "|")
     lines.append("|" + "---|" * len(columns))
@@ -113,7 +113,14 @@ def markdown(
         ]
         if popularity:
             data = row.signals
-            cells.extend([row.local, data.downloads, data.age_days, f"{data.adjustment:+d}"])
+            maintainers = "?" if data.maintainers is None else str(data.maintainers)
+            if data.organization_owned:
+                maintainers += " (org)"
+            elif data.maintainer_bonus:
+                maintainers += f" (+{data.maintainer_bonus})"
+            cells.extend(
+                [row.local, data.downloads, data.age_days, maintainers, f"{data.adjustment:+d}"]
+            )
         cells.append(evidence(usage))
         lines.append("|" + "|".join("?" if v is None else str(v) for v in cells) + "|")
     return "\n".join(lines)

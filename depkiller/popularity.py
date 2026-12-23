@@ -39,6 +39,22 @@ def request(host: str, name: str) -> dict:
         conn.close()
 
 
+def maintainer_count(roles: object) -> int | None:
+    """Count direct publishing accounts without retaining their usernames."""
+    if not isinstance(roles, list):
+        return None
+    accounts = set()
+    for entry in roles:
+        # A partial roster could make a team look like a single maintainer.
+        if not isinstance(entry, dict) or entry.get("role") not in ("Owner", "Maintainer"):
+            return None
+        user = entry.get("user")
+        if not isinstance(user, str) or not user.strip():
+            return None
+        accounts.add(user.strip().casefold())
+    return len(accounts)
+
+
 def project_data(payload: dict) -> dict:
     info = payload.get("info") or {}
     summary = info.get("summary") or info.get("description")
@@ -53,7 +69,15 @@ def project_data(payload: dict) -> dict:
                 dates.append(date.fromisoformat(stamp[:10]))
             except ValueError:
                 continue
-    return {"summary": text, "released": min(dates).isoformat() if dates else None}
+    ownership = payload.get("ownership")
+    if not isinstance(ownership, dict):
+        ownership = {}
+    return {
+        "summary": text,
+        "released": min(dates).isoformat() if dates else None,
+        "maintainers": maintainer_count(ownership.get("roles")),
+        "organization_owned": ownership.get("organization") is not None,
+    }
 
 
 def download_data(payload: dict) -> dict:
@@ -80,7 +104,9 @@ def lookup(host: str, names: list[str], cache: Path) -> dict[str, dict]:
     failure = ""
     for name in names:
         path = cache / f"{host}-{name}.json"
-        if (record := cached(path)) is not None:
+        record = cached(path)
+        # Refresh pre-ownership PyPI records once. Stats have not changed.
+        if record is not None and (host != PYPI or "maintainers" in record):
             records[name] = record
             continue
         if stopped:
@@ -136,8 +162,11 @@ def enrich(candidates: list[Candidate]) -> None:
             age = None
         downloads = counts.get(name, {}).get("downloads")
         summary = info.get("summary")
+        maintainers = info.get("maintainers")
         candidate.signals = Signals(
-            summary if isinstance(summary, str) else "",
-            downloads if type(downloads) is int and downloads >= 0 else None,
-            age,
+            summary=summary if isinstance(summary, str) else "",
+            downloads=downloads if type(downloads) is int and downloads >= 0 else None,
+            age_days=age,
+            maintainers=maintainers if type(maintainers) is int and maintainers >= 0 else None,
+            organization_owned=info.get("organization_owned") is True,
         )

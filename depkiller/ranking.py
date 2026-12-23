@@ -11,9 +11,11 @@ class Signals:
     summary: str = ""
     downloads: int | None = None
     age_days: int | None = None
+    maintainers: int | None = None
+    organization_owned: bool = False
 
     @property
-    def adjustment(self) -> int:
+    def matrix_adjustment(self) -> int:
         if self.downloads is None or self.age_days is None:
             return 0
         # Rows: low, medium, high monthly downloads. Columns: fresh, aging, stale.
@@ -21,6 +23,17 @@ class Signals:
         row = (self.downloads >= 1_000) + (self.downloads >= 100_000)
         column = (self.age_days >= 365) + (self.age_days >= 730)
         return matrix[row][column]
+
+    @property
+    def maintainer_bonus(self) -> int:
+        # Organization teams can have publishing rights outside the direct roster.
+        if self.organization_owned:
+            return 0
+        return {1: 5, 2: 2}.get(self.maintainers, 0)
+
+    @property
+    def adjustment(self) -> int:
+        return self.matrix_adjustment + self.maintainer_bonus
 
 
 @dataclass
@@ -35,9 +48,11 @@ class Candidate:
 
     @property
     def risk(self) -> str:
-        if self.score < 60 or self.usage.flags or self.usage.tool:
+        # Concentrated publishing rights raise review priority only.
+        removal_score = self.local + self.signals.matrix_adjustment
+        if removal_score < 60 or self.usage.flags or self.usage.tool:
             return "high"
-        if self.score < 80:
+        if removal_score < 80:
             return "medium"
         return "low"
 

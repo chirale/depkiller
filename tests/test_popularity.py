@@ -49,6 +49,56 @@ class PopularityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 download_data({"data": {"last_month": count}})
 
+    def test_direct_publishers_are_deduplicated_and_credits_are_ignored(self):
+        payload = {"info": {"maintainer": "One author", "maintainer_email": "a@example.org"}}
+        self.assertIsNone(project_data(payload)["maintainers"])
+        payload["ownership"] = {
+            "roles": [
+                {"role": "Owner", "user": "OwnerName"},
+                {"role": "Maintainer", "user": "ownername"},
+                {"role": "Maintainer", "user": "AnotherUser"},
+            ],
+            "organization": None,
+        }
+        data = project_data(payload)
+        self.assertEqual(data["maintainers"], 2)
+        self.assertFalse(data["organization_owned"])
+        payload["ownership"]["organization"] = "project-org"
+        self.assertTrue(project_data(payload)["organization_owned"])
+
+    def test_missing_or_incomplete_roster_is_neutral(self):
+        owner = {"role": "Owner", "user": "owner"}
+        for ownership in [
+            None,
+            "invalid",
+            {},
+            {"roles": "invalid"},
+            {"roles": [owner, {}]},
+            {"roles": [owner, {"role": "Maintainer", "user": " "}]},
+            {"roles": [owner, {"role": "Unknown", "user": "another"}]},
+        ]:
+            with self.subTest(ownership=ownership):
+                data = project_data({"ownership": ownership, "info": {"summary": "available"}})
+                self.assertIsNone(data["maintainers"])
+                self.assertEqual(data["summary"], "available")
+        self.assertEqual(project_data({"ownership": {"roles": []}})["maintainers"], 0)
+
+    @patch("depkiller.popularity.request")
+    def test_refresh_old_pypi_cache_once_without_storing_usernames(self, get):
+        cache = self.cache / "depkiller"
+        cache.mkdir()
+        path = cache / f"{PYPI}-demo.json"
+        path.write_text('{"summary":"old","released":null}', encoding="utf-8")
+        (cache / f"{STATS}-demo.json").write_text('{"downloads":500}', encoding="utf-8")
+        get.return_value = {"ownership": {"roles": [{"user": "PrivateName", "role": "Owner"}]}}
+        row = Candidate(Usage("demo", []), 70)
+        for _ in range(2):
+            enrich([row])
+            self.assertEqual(row.signals.maintainers, 1)
+            self.assertEqual(row.score, 75)
+        get.assert_called_once_with(PYPI, "demo")
+        self.assertNotIn("PrivateName", path.read_text(encoding="utf-8"))
+
     @patch("depkiller.popularity.HTTPSConnection")
     def test_fixed_hosts_timeout_and_bounded_reads(self, https):
         conn = https.return_value
