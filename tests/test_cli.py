@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import subprocess
 import sys
@@ -310,6 +311,193 @@ class ProjectTests(unittest.TestCase):
         out, _ = self.run_cli(*args, "--top", "1", "--threshold", "0")
         self.assertIn("1/3 candidates", out)
         self.assertNotIn("tomli", out)
+
+    @patch("depkiller.popularity.enrich")
+    @patch("depkiller.cli.inspect_installed")
+    def test_only_explains_filters_without_enriching_omitted_names(self, inspect, enrich):
+        self.write("requirements.txt", "demo-codec\nwide\nplugin\nprivate\nhelper\n")
+        self.write(
+            "app.py",
+            "import demo_codec, wide, helper\nhelper.go()\nwide.go()\n" + "demo_codec.read()\n" * 5,
+        )
+        args = [
+            "--only",
+            "DEMO_Codec",
+            "--only",
+            "missing",
+            "--only",
+            "plugin",
+            "--only",
+            "wide",
+            "--only",
+            "helper",
+            "--only",
+            "private",
+            "--ignore",
+            "private",
+            "--replacement-candidates",
+            "--top",
+            "1",
+            "--popularity",
+        ]
+        out, err = self.run_cli(*args)
+        self.assertEqual(err, "")
+        self.assertIn("filtered by `--only`", out)
+        self.assertIn("underuse 47 is below threshold 50", out)
+        self.assertIn("--threshold 0", out)
+        self.assertIn("not declared here", out)
+        self.assertIn("no API references", out)
+        self.assertIn("outside the displayed rows", out)
+        self.assertNotIn("private", out)
+        self.assertEqual([u.name for u in inspect.call_args.args[1]], ["helper"])
+        self.assertEqual([row.usage.name for row in enrich.call_args.args[0]], ["helper"])
+        data = json.loads(self.run_cli(*args, "--json")[0])
+        project = data["projects"][0]
+        self.assertEqual(project["candidate_count"], 2)
+        self.assertEqual(
+            {name: info["reason"] for name, info in project["omitted"].items()},
+            {
+                "demo-codec": "below_threshold",
+                "missing": "not_found",
+                "plugin": "no_api_references",
+                "wide": "outside_top",
+            },
+        )
+        self.assertEqual(project["omitted"]["demo-codec"]["underuse"], 47)
+        self.assertIn("popularity", project["candidates"][0])
+
+    def test_only_no_results_distinguishes_threshold_from_unmatched_import(self):
+        self.write("app.py", "import demo_codec\ndemo_codec.write(data)\n")
+        out, _ = self.run_cli("--only", "unknown")
+        self.assertIn("no matching import inferred", out)
+        out, _ = self.run_cli("--only", "demo-codec", "--threshold", "64")
+        self.assertIn("below threshold 64", out)
+        self.assertIn("No candidates.", out)
+        out, _ = self.run_cli("--only", "demo-codec")
+        self.assertIn("|demo-codec|63|", out)
+        self.assertNotIn("Omitted selections", out)
+
+    def test_replacement_candidates_prioritize_narrow_usage_before_top(self):
+        self.write("requirements.txt", "unused\nregistration\nsmall\nwide\npair\n")
+        self.write(
+            "app.py",
+            "import registration, small, wide, pair\n"
+            "wide.a(wide.b(), wide.c())\n"
+            "pair.a(pair.b())\n" + "small.work()\n" * 20,
+        )
+
+        def rows(*args):
+            data = json.loads(self.run_cli("--json", "--threshold", "0", *args)[0])
+            return [(c["name"], c["underuse"]) for c in data["projects"][0]["candidates"]]
+
+        default = rows()
+        self.assertEqual(
+            [name for name, _ in default], ["unused", "registration", "pair", "wide", "small"]
+        )
+        mode = "--replacement-candidates"
+        self.assertEqual(rows(mode), [default[2], default[4], default[3]])
+        self.assertEqual(rows(mode, "--top", "2"), [default[2], default[4]])
+        out, _ = self.run_cli(mode)
+        self.assertIn("1/1 candidate", out)
+        self.assertIn("|pair|", out)
+
+    def test_plan_and_json_distinguish_references_from_direct_calls_without_values(self):
+        self.write(
+            "app.py",
+            """
+            from demo_codec import encode as pack
+            callback = pack
+            pack('sensitive', strict=True, **hidden_options)
+            pack(payload, limit=12345678, strict=False)
+            """,
+        )
+        out, _ = self.run_cli("--plan")
+        self.assertIn("2 calls, first at `app.py:3`", out)
+        self.assertIn("Trace forwarded keyword arguments", out)
+        self.assertIn("`limit`, `strict`, `**` (unknown keys)", out)
+        raw, err = self.run_cli("--json", "--plan")
+        self.assertEqual(err, "")
+        for value in ("sensitive", "hidden_options", "payload", "12345678", str(self.root)):
+            self.assertNotIn(value, raw + out)
+        data = json.loads(raw)
+        self.assertEqual(data["schema_version"], 1)
+        self.assertEqual(data["removal_risk"], "unknown")
+        (project,) = data["projects"]
+        (row,) = project["candidates"]
+        self.assertTrue(project["inferred"])
+        self.assertIn("direct dependency", project["checks"][0])
+        self.assertEqual(row["references"], 3)
+        self.assertNotIn("popularity", row)
+        self.assertEqual(row["apis"][0]["site"], "app.py:2")
+        self.assertEqual(
+            row["apis"][0]["calls"],
+            {
+                "count": 2,
+                "site": "app.py:3",
+                "test_count": 0,
+                "non_test_count": 2,
+                "test_site": "",
+                "non_test_site": "app.py:3",
+                "keywords": ["limit", "strict"],
+                "unpacked": True,
+            },
+        )
+
+    def test_imports_outside_tests_with_direct_calls_only_in_tests(self):
+        self.write("app.py", "import demo_codec\ncallback = demo_codec.pack\n")
+        self.write("tests/unit.py", "import demo_codec\ndemo_codec.pack(data)\n")
+        opts = ["--threshold", "0", "--plan"]
+        (row,) = json.loads(self.run_cli("--json", *opts)[0])["projects"][0]["candidates"]
+        self.assertFalse(row["tests_only"])
+        self.assertIn("callbacks", row["check"])
+        calls = row["apis"][0]["calls"]
+        self.assertEqual((calls["test_count"], calls["non_test_count"]), (1, 0))
+        self.assertEqual(calls["test_site"], "tests/unit.py:2")
+        out, _ = self.run_cli(*opts)
+        self.assertIn("calls only in tests, imports elsewhere", out)
+        self.assertIn("test calls only", out)
+
+    def test_mixed_calls_keep_both_sites_and_first_observation(self):
+        self.write("conftest.py", "from demo import run\nrun()\nrun()\n")
+        self.write("main.py", "from demo import run\nrun()\n")
+        opts = ["--threshold", "0", "--plan"]
+        (row,) = json.loads(self.run_cli("--json", *opts)[0])["projects"][0]["candidates"]
+        calls = row["apis"][0]["calls"]
+        self.assertEqual((calls["test_count"], calls["non_test_count"]), (2, 1))
+        self.assertEqual((calls["site"], calls["test_site"]), ("conftest.py:2", "conftest.py:2"))
+        self.assertEqual(calls["non_test_site"], "main.py:2")
+        out, _ = self.run_cli(*opts)
+        self.assertIn("2 in tests at `conftest.py:2`, 1 elsewhere at `main.py:2`", out)
+        self.assertNotIn("calls only in tests", out)
+
+    def test_json_preserves_coverage_warnings_without_replacement_advice(self):
+        self.write("requirements.txt", "tomli\nunused")
+        self.write("good.py", "import tomli\ntomli.loads(text)")
+        self.write("bad.py", "if True")
+        self.write("deps/tomli-1.dist-info/RECORD", "tomli.py,,")
+        self.write("deps/tomli.py", "pass")
+        out, err = self.run_cli("--json", "--plan", "--site-packages", str(self.root / "deps"))
+        self.assertIn("bad.py", err)
+        project = json.loads(out)["projects"][0]
+        self.assertTrue(project["incomplete"])
+        self.assertEqual(project["skipped"], 1)
+        self.assertIn("coverage gaps", project["checks"][0])
+        unused, parser = project["candidates"]
+        self.assertFalse(unused["tests_only"])
+        self.assertEqual(parser["network"]["source"], "?")
+        self.assertNotIn("check", parser)
+        self.assertNotIn("compare", parser)
+
+    def test_incomplete_plan_takes_precedence_even_when_filter_removes_all_rows(self):
+        self.write("requirements.txt", "demo\n")
+        self.write("broken.py", "if True")
+        args = ["--only", "demo", "--replacement-candidates", "--plan"]
+        out, _ = self.run_cli(*args)
+        self.assertIn("coverage gaps", out)
+        self.assertNotIn("Run without", out)
+        data = json.loads(self.run_cli(*args, "--json")[0])["projects"][0]
+        self.assertEqual(data["candidates"], [])
+        self.assertIn("coverage gaps", data["checks"][0])
 
     def test_plan_groups_checks_and_keeps_ranking_and_sources_unchanged(self):
         self.write("requirements.txt", "unused\nother\nrequests\ntomli")

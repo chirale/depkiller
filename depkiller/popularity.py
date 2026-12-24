@@ -204,7 +204,8 @@ def enrich(candidates: list[Candidate]) -> None:
     if not candidates:
         return
     cache = cache_directory()
-    names = [c.usage.name for c in candidates]
+    # Multiple projects can display the same distribution.
+    names = list(dict.fromkeys(c.usage.name for c in candidates))
     # One sequential queue per service. Both services can progress independently.
     with ThreadPoolExecutor(max_workers=2) as pool:
         pypi = pool.submit(lookup, PYPI, names, cache)

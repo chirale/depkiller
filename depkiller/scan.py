@@ -38,6 +38,27 @@ ALIASES = {
 
 
 @dataclass
+class CallInfo:
+    """Direct calls to one imported API, retaining only keyword names."""
+
+    site: str
+    count: int = 0
+    keywords: set[str] = field(default_factory=set)
+    unpacked: bool = False
+    test_count: int = 0
+    test_site: str = ""
+    non_test_site: str = ""
+
+    def record(self, site: str, test: bool) -> None:
+        self.count += 1
+        if test:
+            self.test_count += 1
+            self.test_site = self.test_site or site
+        else:
+            self.non_test_site = self.non_test_site or site
+
+
+@dataclass
 class Usage:
     name: str
     origins: list[str]
@@ -50,6 +71,11 @@ class Usage:
     tests_only: bool = True
     network: Network = field(default_factory=Network)
     shared_import: str = ""
+    calls: dict[str, CallInfo] = field(default_factory=dict)
+
+    @property
+    def calls_only_in_tests(self) -> bool:
+        return bool(self.calls) and all(c.count == c.test_count for c in self.calls.values())
 
     def imported(self, path: str, line: int, test: bool) -> None:
         self.files.add(path)
@@ -256,6 +282,19 @@ class References(ast.NodeVisitor):
 
     def visit_Call(self, node: ast.Call) -> None:
         function, dep = self.qualified(node.func)
+        # Client methods resolved via a constructor are network evidence only.
+        # The normal AST walk below still counts the callee reference exactly once.
+        if dep and "()" not in function:
+            site = f"{self.path}:{node.lineno}"
+            if function not in dep.calls:
+                dep.calls[function] = CallInfo(site)
+            call = dep.calls[function]
+            call.record(site, self.test)
+            for keyword in node.keywords:
+                if keyword.arg is None:
+                    call.unpacked = True
+                else:
+                    call.keywords.add(keyword.arg)
         if function and is_network_call(function, node):
             site = f"{self.path}:{node.lineno}"
             if dep and not dep.network.api:
@@ -417,7 +456,9 @@ def parse_source(source: bytes, path: Path) -> ast.Module:
         return ast.parse(source, filename=str(path))
 
 
-def scan(root: Path, files: list[Path], inventory: Inventory) -> int:
+def scan(
+    root: Path, files: list[Path], inventory: Inventory, *, diagnostic_root: Path | None = None
+) -> int:
     skipped = 0
     for path in files:
         relative = path.relative_to(root)
@@ -428,7 +469,7 @@ def scan(root: Path, files: list[Path], inventory: Inventory) -> int:
                 References(inventory, relative).visit(tree)
         except (OSError, SyntaxError, UnicodeError, ValueError, RecursionError) as error:
             # Parser messages can include source text and raw control characters.
-            site = repr(relative.as_posix())[1:-1]
+            site = repr(path.relative_to(diagnostic_root or root).as_posix())[1:-1]
             if isinstance(error, SyntaxError) and error.lineno:
                 site += f":{error.lineno}"
             print(f"Skipped {site}: {type(error).__name__}", file=sys.stderr)

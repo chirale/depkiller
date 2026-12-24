@@ -1,6 +1,8 @@
 # Do the first five rows suggest useful changes?
 
-**One proposal in 15 rows (6.7%).** HTTPX had one development dependency worth testing for removal. Rich and Scrapy had none that met the criteria below. This pilot found plenty of uses outside ordinary import statements. A small footprint alone was a poor predictor of easy savings.
+**One proposal in 15 rows (6.7%) with the default ranking (`--top 5`).** HTTPX had one development dependency worth testing for removal. Rich and Scrapy had none that met the criteria below. This pilot found plenty of uses outside ordinary import statements. A small footprint alone was a poor predictor of easy savings.
+
+This pilot did not evaluate `--replacement-candidates` or measure how much time a reviewer saved finding relevant code. We measured [the size of the first review prompt](evaluation.md) separately.
 
 ## What counted
 

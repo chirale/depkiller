@@ -35,5 +35,9 @@ def underuse(usage: Usage, total_files: int) -> int:
     return max(0, 100 - round(cost) - (25 if usage.tool else 0))
 
 
-def rank(candidates: list[Candidate]) -> list[Candidate]:
-    return sorted(candidates, key=lambda c: (-c.score, c.usage.name))
+def rank(candidates: list[Candidate], *, replacements: bool = False) -> list[Candidate]:
+    # Keep the score interpretable even when prioritizing narrow interfaces.
+    return sorted(
+        candidates,
+        key=lambda c: (replacements and len(c.usage.symbols) > 2, -c.score, c.usage.name),
+    )

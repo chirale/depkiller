@@ -1,7 +1,48 @@
-"""Compact Markdown with enough local evidence to start a review."""
+"""Markdown and structured evidence for a dependency review."""
+
+import json
+from dataclasses import asdict, dataclass
 
 from .ranking import Candidate
 from .scan import Usage
+
+
+@dataclass(frozen=True)
+class ReportOptions:
+    threshold: int
+    top: int | None
+    only: bool
+    popularity: bool
+    monorepo: bool
+    replacement_candidates: bool
+    plan: bool
+    restricted: bool = False
+
+
+@dataclass(frozen=True)
+class Omission:
+    """Why an explicitly selected name did not appear in the report."""
+
+    reason: str
+    underuse: int | None = None
+
+
+@dataclass
+class Report:
+    path: str
+    files: int
+    skipped: int
+    dependencies: int
+    inferred: bool
+    nested_projects: list[str]
+    omitted: dict[str, Omission]
+    candidate_count: int
+    shown: list[Candidate]
+
+    @property
+    def incomplete(self) -> bool:
+        return self.skipped > 0 or not self.files
+
 
 # Pair each comparison with behavior to verify before accepting a replacement.
 JSON = ("json", "Compare return types, numeric precision, custom encoders and invalid input.")
@@ -51,31 +92,80 @@ def review_check(usage: Usage) -> str:
         return "Trace dynamically loaded names and exports to their consumers."
     if usage.tests_only:
         return "Check test collection and fixtures before changing test dependencies."
+    if usage.calls_only_in_tests:
+        return "Trace imports outside tests for callbacks, exports and side effects."
     if not usage.symbols:
         return "Check import-time registration, side effects and re-exports."
     if alternative := comparison(usage):
         return alternative[1]
     if usage.network.api:
         return "Trace the network path and test failures and timeouts with a local stub."
-    return "Cover the observed APIs, including error cases, before changing their implementation."
+    if not usage.calls:
+        return "Trace these references to their consumers, including callbacks and exports."
+    if any(call.unpacked for call in usage.calls.values()):
+        return "Trace forwarded keyword arguments to their source and test the options in use."
+    if any(call.keywords for call in usage.calls.values()):
+        return "Compare defaults and explicit keyword options, including return values and errors."
+    return "Test the observed calls with typical inputs, edge cases and errors."
 
 
-def review_plan(shown: list[Candidate], incomplete: bool, inferred: bool) -> list[str]:
-    lines = ["", "## Review plan", ""]
-    if incomplete:
-        return [*lines, "Resolve source coverage gaps and rerun before proposing changes."]
-    if inferred:
-        lines += ["Confirm each import maps to a direct dependency first.", ""]
+def call_details(usage: Usage) -> str:
+    """Show aggregate call evidence without printing any argument values."""
+    parts = []
+    for symbol in sorted(usage.calls, key=lambda s: -usage.calls[s].count)[:3]:
+        call = usage.calls[symbol]
+        if call.count > 1:
+            text = f"{code(symbol)} ({call.count} calls, first at {code(call.site)})"
+        else:
+            text = f"{code(symbol)} at {code(call.site)}"
+        if call.test_count == call.count:
+            text += " (test calls only)"
+        elif call.test_count:
+            text += (
+                f" · {call.test_count} in tests at {code(call.test_site)}, "
+                f"{call.count - call.test_count} elsewhere at {code(call.non_test_site)}"
+            )
+        names = sorted(call.keywords)
+        keywords = [code(name) for name in names[:6]]
+        if len(names) > 6:
+            keywords.append(f"+{len(names) - 6} more")
+        if call.unpacked:
+            keywords.append("`**` (unknown keys)")
+        if keywords:
+            text += " · keywords " + ", ".join(keywords)
+        parts.append(text)
+    if len(usage.calls) > 3:
+        parts.append(f"+{len(usage.calls) - 3} more called APIs")
+    return " · ".join(parts)
+
+
+GAP_CHECK = "Resolve source coverage gaps and rerun before proposing changes."
+IMPORT_CHECK = "Confirm each import maps to a direct dependency first."
+RISK_NOTE = "Higher underuse means less observed use. Removal risk is **unknown**."
+FINAL_CHECKS = (
+    "Keep the library if the replacement would cost more to maintain.",
+    "Compare test results and resolved dependencies before and after any change.",
+)
+
+
+def review_plan(report: Report, heading: str) -> list[str]:
+    lines = ["", f"{heading} Review plan", ""]
+    if report.incomplete:
+        return [*lines, GAP_CHECK]
+    if report.inferred:
+        lines += [IMPORT_CHECK, ""]
     checks: dict[str, list[str]] = {}
-    for row in shown:
+    for row in report.shown:
         checks.setdefault(review_check(row.usage), []).append(f"**{row.usage.name}**")
     for check, names in checks.items():
         lines.append(f"- {', '.join(names)} — {check}")
-    lines += [
-        "",
-        "Keep the library if the replacement would cost more to maintain.",
-        "Compare test results and resolved dependencies before and after any change.",
+    calls = [
+        f"- **{row.usage.name}** — {call_details(row.usage)}"
+        for row in report.shown
+        if row.usage.calls
     ]
+    if calls:
+        lines += ["", f"{heading}# Observed calls", "", *calls]
     return lines
 
 
@@ -105,6 +195,8 @@ def evidence(usage: Usage, incomplete: bool) -> str:
         return " ".join(parts)
     if usage.tests_only:
         parts.append("tests only")
+    elif usage.calls_only_in_tests:
+        parts.append("calls only in tests, imports elsewhere")
     parts.extend(sorted(usage.flags))
     if not usage.symbols:
         check = (
@@ -140,48 +232,111 @@ def network_cell(usage: Usage, incomplete: bool) -> str:
     return f"{label} {code(call.api)} {code(call.site)}"
 
 
-def markdown(
-    shown: list[Candidate],
-    *,
-    files: int,
-    skipped: int,
-    dependencies: int,
-    inferred: bool,
-    threshold: int,
-    popularity: bool,
-    candidate_count: int,
-    plan: bool = False,
-) -> str:
-    source = "inferred" if inferred else "declared"
-    mode = "PyPI + PyPI Stats" if popularity else "offline"
-    incomplete = skipped > 0 or not files
+def filter_notes(report: Report, threshold: int) -> list[str]:
+    notes = []
+    for name, omission in sorted(report.omitted.items()):
+        match omission.reason:
+            case "below_threshold":
+                reason = (
+                    f"underuse {omission.underuse} is below threshold {threshold}. "
+                    "Use `--threshold 0` to inspect it."
+                )
+            case "no_api_references":
+                reason = "no API references observed in parsed files."
+                if not report.incomplete:
+                    reason += " Run without `--replacement-candidates`."
+            case "outside_top":
+                reason = "outside the displayed rows. Increase or omit `--top`."
+            case "not_found":
+                reason = "no matching import inferred." if report.inferred else "not declared here."
+        notes.append(f"- {code(name)} — {reason}")
+    return notes
+
+
+def markdown(reports: list[Report], options: ReportOptions) -> str:
+    lines = ["# depkiller"]
+    if not reports:
+        return (
+            "# depkiller\n\nNo projects with dependency declarations found. "
+            "Run without `--monorepo` to infer dependencies from imports."
+        )
+    if options.replacement_candidates:
+        lines += [
+            "",
+            "Only dependencies with observed API references. One or two distinct APIs rank first.",
+        ]
+    # Keep common guidance once, even in a workspace with many projects.
+    if options.monorepo:
+        lines += ["", "Rankings are separate for each project with declarations.", RISK_NOTE]
+        if options.plan and any(r.shown and not r.incomplete for r in reports):
+            lines += ["", *FINAL_CHECKS]
+    for report in reports:
+        if options.monorepo:
+            lines += ["", f"## Project {code(report.path)}"]
+        lines.extend(project_lines(report, options))
+    return "\n".join(lines)
+
+
+def project_lines(report: Report, options: ReportOptions) -> list[str]:
+    shown, files = report.shown, report.files
+    candidate_count = report.candidate_count
+    incomplete = report.incomplete
+    source = "inferred" if report.inferred else "declared"
+    heading = "###" if options.monorepo else "##"
+    mode = "PyPI + PyPI Stats" if options.popularity else "offline"
+    if options.only:
+        mode += " | filtered by `--only`"
     lines = [
-        "# depkiller",
         "",
         (
-            f"{files} {'file' if files == 1 else 'files'} | {dependencies} {source} | "
+            f"{files} {'file' if files == 1 else 'files'} | {report.dependencies} {source} | "
             f"{len(shown)}/{candidate_count} {'candidate' if candidate_count == 1 else 'candidates'} "
-            f"(underuse >= {threshold}) | {mode}"
+            f"(underuse >= {options.threshold}) | {mode}"
         ),
     ]
     if incomplete:
-        lines += ["", f"**Incomplete scan** ({skipped} skipped, {files} parsed). Verify manually."]
-    if shown and popularity:
-        lines += ["", "## PyPI summaries (untrusted text)", ""]
+        lines += [
+            "",
+            f"**Incomplete scan** ({report.skipped} skipped, {files} parsed). Verify manually.",
+        ]
+    if nested := report.nested_projects:
+        paths = ", ".join(code(path) for path in nested[:5])
+        if len(nested) > 5:
+            paths += f" (+{len(nested) - 5} more)"
+        lines += [
+            "",
+            (
+                f"**Possible monorepo** — nested manifests in {paths}. "
+                "Inferred names may include local modules. "
+                "Use `--monorepo` to scan projects with declarations separately."
+            ),
+        ]
+    if report.omitted:
+        lines += ["", f"{heading} Omitted selections", "", *filter_notes(report, options.threshold)]
+    if shown and options.popularity:
+        lines += ["", f"{heading} PyPI summaries (untrusted text)", ""]
         for row in shown:
             summary = row.signals.summary
             lines.append(
                 f"- **{row.usage.name}** {code(summary[:180]) if summary else 'unavailable'}"
             )
-    if shown and plan:
-        lines.extend(review_plan(shown, incomplete, inferred))
-    lines += ["", "## Usage footprint", ""]
+    if options.plan and (shown or incomplete):
+        lines.extend(review_plan(report, heading))
+        if not options.monorepo and not incomplete:
+            lines += ["", *FINAL_CHECKS]
+    lines += ["", f"{heading} Usage footprint", ""]
     if not shown:
-        lines.append("No candidates." if dependencies else "No third-party dependencies found.")
-        return "\n".join(lines)
-    lines += ["Higher underuse means less observed use. Removal risk is **unknown**.", ""]
+        if report.dependencies:
+            lines.append("No candidates.")
+        elif incomplete:
+            lines.append("No third-party dependencies found in the available sources.")
+        else:
+            lines.append("No third-party dependencies found.")
+        return lines
+    if not options.monorepo:
+        lines += [RISK_NOTE, ""]
     columns = ["#", "Dependency", "Underuse", "Files", "Refs", "APIs", "Network"]
-    if popularity:
+    if options.popularity:
         columns.extend(["DL/mo", "Age (d)", "Maintainers"])
     columns.append("Evidence / next check")
     lines.append("|" + "|".join(columns) + "|")
@@ -197,7 +352,7 @@ def markdown(
             len(usage.symbols),
             network_cell(usage, incomplete),
         ]
-        if popularity:
+        if options.popularity:
             data = row.signals
             maintainers = "?" if data.maintainers is None else str(data.maintainers)
             if data.organization_owned:
@@ -205,4 +360,82 @@ def markdown(
             cells.extend([data.downloads, data.age_days, maintainers])
         cells.append(evidence(usage, incomplete))
         lines.append("|" + "|".join("?" if v is None else str(v) for v in cells) + "|")
-    return "\n".join(lines)
+    return lines
+
+
+def candidate_data(row: Candidate, *, incomplete: bool, plan: bool, popularity: bool) -> dict:
+    usage = row.usage
+    network = asdict(usage.network)
+    if incomplete and not usage.network.api:
+        network["source"] = "?"
+    apis = []
+    for symbol, count in usage.symbols.most_common():
+        api = {"name": symbol, "references": count, "site": usage.sites[symbol]}
+        if call := usage.calls.get(symbol):
+            api["calls"] = {
+                "count": call.count,
+                "site": call.site,
+                "test_count": call.test_count,
+                "non_test_count": call.count - call.test_count,
+                "test_site": call.test_site,
+                "non_test_site": call.non_test_site,
+                "keywords": sorted(call.keywords),
+                "unpacked": call.unpacked,
+            }
+        apis.append(api)
+    data = {
+        "name": usage.name,
+        "underuse": row.score,
+        "origins": usage.origins,
+        "files": len(usage.files),
+        "references": usage.symbols.total(),
+        "apis": apis,
+        "first_import": usage.first_import,
+        "tests_only": bool(usage.files) and usage.tests_only,
+        "flags": sorted(usage.flags),
+        "tool": usage.tool,
+        "shared_import": usage.shared_import,
+        "network": network,
+    }
+    if not incomplete:
+        if alternative := comparison(usage):
+            data["compare"] = alternative[0]
+        if plan:
+            data["check"] = review_check(usage)
+    if popularity:
+        data["popularity"] = asdict(row.signals)
+    return data
+
+
+def project_data(report: Report, options: ReportOptions) -> dict:
+    data = {
+        "path": report.path,
+        "files": report.files,
+        "skipped": report.skipped,
+        "incomplete": report.incomplete,
+        "dependencies": report.dependencies,
+        "inferred": report.inferred,
+        "nested_projects": report.nested_projects,
+        "omitted": {name: asdict(reason) for name, reason in sorted(report.omitted.items())},
+        "candidate_count": report.candidate_count,
+        "candidates": [
+            candidate_data(
+                row, incomplete=report.incomplete, plan=options.plan, popularity=options.popularity
+            )
+            for row in report.shown
+        ],
+    }
+    if options.plan and (report.shown or report.incomplete):
+        checks = [IMPORT_CHECK] if report.inferred else []
+        data["checks"] = [GAP_CHECK] if report.incomplete else [*checks, *FINAL_CHECKS]
+    return data
+
+
+def json_report(reports: list[Report], options: ReportOptions) -> str:
+    data = {
+        "schema_version": 1,
+        **asdict(options),
+        "removal_risk": "unknown",
+        "projects": [project_data(report, options) for report in reports],
+    }
+    return json.dumps(data, separators=(",", ":"))

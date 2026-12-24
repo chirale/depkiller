@@ -13,6 +13,7 @@ from pathlib import Path
 
 NAME = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
 REQUIREMENT = re.compile(rf"({NAME.pattern})\s*(?=$|\[|[<>=!~;@(#])")
+MANIFESTS = {os.path.normcase(name) for name in ("pyproject.toml", "setup.cfg", "Pipfile")}
 SKIP = {
     "__pycache__",
     "__pypackages__",
@@ -79,7 +80,7 @@ def requirement_entries(root: Path) -> Iterator[tuple[str, str]]:
         if linked(folder):
             continue
         for path in sorted(folder.glob("requirements*" if folder == root else "*")):
-            if path.suffix in {".txt", ".in"}:
+            if os.path.normcase(path.suffix) in {".txt", ".in"}:
                 pending.append(path)
 
     seen = set()
@@ -226,19 +227,22 @@ def declarations(root: Path) -> dict[str, Declaration]:
     return dict(sources)
 
 
-def find_sources(
-    root: Path, exclude: list[str], site: Path | None = None
-) -> tuple[list[Path], set[str]]:
-    """Recognize local modules in both flat and src layouts."""
-    files = []
-    local = set()
+def _excluded(path: Path, root: Path, exclude: list[str]) -> bool:
+    if not exclude:
+        return False
+    relative = path.relative_to(root).as_posix()
+    return any(fnmatchcase(relative, pat) for pat in exclude)
 
-    def remember_local(path: Path) -> None:
-        parts = path.relative_to(root).parts
-        local.add(parts[1] if parts[0] == "src" and len(parts) > 1 else parts[0])
 
-    def excluded(path: Path) -> bool:
-        return any(fnmatchcase(path.relative_to(root).as_posix(), pat) for pat in exclude)
+def _walk(
+    root: Path,
+    exclude: list[str],
+    site: Path | None,
+    *,
+    prune: set[Path] | None = None,
+    exclude_root: Path | None = None,
+) -> Iterator[tuple[Path, list[str], list[Path]]]:
+    """Share traversal boundaries between project discovery and source scans."""
 
     def fail(error: OSError) -> None:
         raise error
@@ -248,24 +252,76 @@ def find_sources(
             dirs.clear()
             continue
         keep = []
+        omitted = []
         for name in sorted(dirs):
             folder = base / name
             if name in SKIP or name.startswith(".") or folder == site or linked(folder):
                 continue
-            # Skipping local code must not turn its imports into PyPI lookups.
-            if excluded(folder):
-                remember_local(folder)
-                if folder == root / "src":
-                    # The import roots live one level below src. Inspect names
-                    # only, without opening files or descending into packages.
-                    for child in folder.glob("*"):
-                        if child.is_dir(follow_symlinks=False):
-                            local.add(child.name)
-                        elif child.suffix == ".py":
-                            local.add(child.stem)
+            if prune and folder in prune:
+                continue
+            if _excluded(folder, exclude_root or root, exclude):
+                omitted.append(folder)
             else:
                 keep.append(name)
         dirs[:] = keep
+        yield base, names, omitted
+
+
+def _manifest_roots(root: Path, base: Path, names: list[str]) -> Iterator[Path]:
+    """Identify candidate roots by filename without reading nested metadata."""
+    for name in names:
+        owner = base
+        filename = os.path.normcase(name)
+        if filename not in MANIFESTS:
+            if not filename.endswith((".txt", ".in")) or filename in {".txt", ".in"}:
+                continue
+            if base != root and os.path.normcase(base.name) == "requirements":
+                owner = base.parent
+            elif not filename.startswith("requirements"):
+                continue
+        if (base / name).is_file(follow_symlinks=False):
+            yield owner
+
+
+def discover_projects(root: Path, exclude: list[str], site: Path | None = None) -> list[Path]:
+    """Find directories with supported manifests without parsing project files."""
+    projects = set()
+    for base, names, _ in _walk(root, exclude, site):
+        projects.update(_manifest_roots(root, base, names))
+    return sorted(projects, key=lambda path: path.as_posix())
+
+
+def find_sources(
+    root: Path,
+    exclude: list[str],
+    site: Path | None = None,
+    *,
+    projects: set[Path] | None = None,
+    prune: set[Path] | None = None,
+    exclude_root: Path | None = None,
+) -> tuple[list[Path], set[str]]:
+    """Recognize local modules and optionally collect manifest roots in the same walk."""
+    files = []
+    local = set()
+
+    def remember_local(path: Path) -> None:
+        parts = path.relative_to(root).parts
+        local.add(parts[1] if parts[0] == "src" and len(parts) > 1 else parts[0])
+
+    for base, names, omitted in _walk(root, exclude, site, prune=prune, exclude_root=exclude_root):
+        if projects is not None:
+            projects.update(_manifest_roots(root, base, names))
+        # Skipping local code must not turn its imports into PyPI lookups.
+        for folder in omitted:
+            remember_local(folder)
+            if folder == root / "src":
+                # The import roots live one level below src. Inspect names
+                # only, without opening files or descending into packages.
+                for child in folder.glob("*"):
+                    if child.is_dir(follow_symlinks=False):
+                        local.add(child.name)
+                    elif child.suffix == ".py":
+                        local.add(child.stem)
         for name in sorted(names):
             if not name.endswith(".py") or name.startswith("."):
                 continue
@@ -275,6 +331,6 @@ def find_sources(
             remember_local(path.with_suffix(""))
             if name == "__init__.py" and base == root:
                 local.add(root.name)
-            if not excluded(path):
+            if not _excluded(path, exclude_root or root, exclude):
                 files.append(path)
     return files, local
